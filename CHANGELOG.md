@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.2
+
+### Highlights
+- **Hybrid BM25, Typo Correction & Structured Metadata Ranking**: Added query filler stopword filtering (`all`, `every`, `show`, `find`, `get`, `with`, etc.), weighted FTS5 scoring (`title` and `tags` weighted 2.5x above body `content`), automatic bounded Damerau-Levenshtein typo resolution against vault vocabulary, qualified multi-token/entity-table fallback in `search_bm25_hybrid`, and explicit `tags`/`title`/`entities` ranking boosts (`compute_metadata_boost`) while preserving unclamped RRF ordering.
+- **Query-Aware Multi-Hop Recall (`--multi-hop`)**: Reinforced already-retrieved direct matches when reached along graph edges and scored newly discovered 1-hop neighbors by edge weight and query relevance instead of a flat `0.8x` decay that previously allowed unrelated neighbors to evict direct hits.
+- **Multi-Record Answer Synthesis (`lmem answer`)**: Expanded `is_synthesis_query` for multi-item list and plural-entity queries (`all ...`, `list ...`, `who are ...`, `which are ...`), automatically enabled 1-hop graph expansion with a wider candidate pool (`limit.max(20)`), forwarded candidate tags in synthesis prompts, and raised synthesis output token capacity to `1024`.
+
 ## 0.12.1
 
 ### Highlights

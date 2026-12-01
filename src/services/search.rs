@@ -8,12 +8,16 @@ use std::collections::{HashMap, HashSet};
 pub struct HybridSearchEngine;
 
 impl HybridSearchEngine {
-    /// Extract non-stopword tokens from query for acronym/initials matching.
+    /// Extract non-stopword tokens from query for acronym/initials/metadata matching.
     pub fn extract_query_tokens(query: &str) -> Vec<String> {
         const STOPWORDS: &[&str] = &[
             "who", "what", "where", "when", "why", "how", "is", "are", "was", "were", "the", "a",
             "an", "in", "on", "at", "to", "for", "of", "with", "by", "from", "as", "and", "or",
-            "my", "me", "do", "does", "did", "user", "name",
+            "my", "me", "our", "your", "do", "does", "did", "user", "name", "which", "please",
+            "tell", "all", "any", "every", "show", "give", "get", "find", "about", "them", "these",
+            "those", "their", "there", "here", "have", "has", "had", "can", "could", "would",
+            "should", "will", "shall", "may", "might", "without", "into", "onto", "than", "then",
+            "also", "just", "only",
         ];
         query
             .split(|c: char| !c.is_alphanumeric())
@@ -141,6 +145,81 @@ impl HybridSearchEngine {
         }
     }
 
+    fn word_matches_token(word: &str, tok: &str) -> bool {
+        if word == tok {
+            return true;
+        }
+        if tok.len() >= 5 && tok.strip_suffix('s').is_some_and(|s| word == s) {
+            return true;
+        }
+        if word.len() >= 5 && word.strip_suffix('s').is_some_and(|s| s == tok) {
+            return true;
+        }
+        false
+    }
+
+    /// Compute structured metadata boost for explicit tags, title tokens, and entity slots.
+    pub fn compute_metadata_boost(query_tokens: &[String], mem: &MemoryRecord) -> f32 {
+        if query_tokens.is_empty() {
+            return 0.0;
+        }
+
+        let tags_lower: Vec<String> = mem.tags.iter().map(|t| t.to_lowercase()).collect();
+        let title_words: Vec<String> = mem
+            .title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect();
+        let entity_words: Vec<String> = mem
+            .entities
+            .iter()
+            .flat_map(|e| {
+                e.name
+                    .split(|c: char| !c.is_alphanumeric())
+                    .chain(e.val.split(|c: char| !c.is_alphanumeric()))
+            })
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect();
+
+        let mut tag_boost = 0.0f32;
+        let mut title_boost = 0.0f32;
+        let mut entity_boost = 0.0f32;
+        let mut seen = HashSet::new();
+
+        for q_tok in query_tokens {
+            if !seen.insert(q_tok.as_str()) {
+                continue;
+            }
+            if tags_lower
+                .iter()
+                .any(|t| Self::word_matches_token(t, q_tok) || t.starts_with(&format!("{q_tok}-")))
+            {
+                tag_boost += 0.14;
+            }
+            if title_words
+                .iter()
+                .any(|w| Self::word_matches_token(w, q_tok))
+            {
+                title_boost += 0.10;
+            }
+            if entity_words
+                .iter()
+                .any(|w| Self::word_matches_token(w, q_tok))
+            {
+                entity_boost += 0.08;
+            }
+        }
+
+        let total = tag_boost.min(0.24) + title_boost.min(0.18) + entity_boost.min(0.14);
+        if total.is_finite() {
+            total.clamp(0.0, 0.30)
+        } else {
+            0.0
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn search(
         storage: &Storage,
@@ -232,15 +311,31 @@ impl HybridSearchEngine {
             limit.saturating_mul(6).max(80)
         };
 
-        // 1. BM25 Search via FTS5
+        // 1. Hybrid BM25 + Fuzzy/Entity Search via FTS5
         let mut bm25_ranks: HashMap<String, usize> = HashMap::new();
+        let mut corrected_text: Option<String> = None;
+        let mut fallback_tokens: Vec<String> = Vec::new();
         if has_text {
-            let bm25_results =
-                storage.search_bm25(input.text, category, status, as_of, fetch_limit)?;
-            for (rank_idx, (id, _)) in bm25_results.iter().enumerate() {
+            let hybrid =
+                storage.search_bm25_hybrid(input.text, category, status, as_of, fetch_limit)?;
+            for (rank_idx, (id, _)) in hybrid.ranked_ids.iter().enumerate() {
                 bm25_ranks.insert(id.clone(), rank_idx + 1);
             }
+            corrected_text = hybrid.corrected_query;
+            fallback_tokens = hybrid.resolved_tokens;
         }
+        let effective_text = corrected_text.as_deref().unwrap_or(input.text);
+        let effective_input = crate::services::embeddings::MultimodalInput {
+            text: effective_text,
+            image_b64: input.image_b64,
+            audio_b64: input.audio_b64,
+        };
+        let extracted_effective = Self::extract_query_tokens(effective_text);
+        let effective_tokens = if extracted_effective.is_empty() {
+            fallback_tokens
+        } else {
+            extracted_effective
+        };
 
         // 2. Vector Cosine Search
         let mut vector_ranks: HashMap<String, usize> = HashMap::new();
@@ -248,7 +343,7 @@ impl HybridSearchEngine {
 
         {
             let query_vector = embedder
-                .embed_multimodal(input)
+                .embed_multimodal(&effective_input)
                 .context("Query embedding failed")?;
             crate::embeddings::validate_vector(&query_vector)?;
             let candidates =
@@ -328,7 +423,7 @@ impl HybridSearchEngine {
 
         // 4. Hydrate, deduplicate identical content, and apply Acronym/Initials boost
         let mut seen_contents: HashSet<(MemoryType, String)> = HashSet::new();
-        let mut results = Vec::new();
+        let mut scored_results: Vec<(f32, ScoredMemory)> = Vec::new();
 
         let mut memories = storage.get_memories_exact(&inspect_ids)?;
         for id in inspect_ids {
@@ -345,14 +440,18 @@ impl HybridSearchEngine {
                 }
                 let bm25_rank = bm25_ranks.get(&id).copied();
                 let vector_rank = vector_ranks.get(&id).copied();
-                let boost = Self::compute_acronym_and_lexical_boost(&query_tokens, &mem);
+                let boost = Self::compute_acronym_and_lexical_boost(&effective_tokens, &mem);
+                let meta_boost = Self::compute_metadata_boost(&effective_tokens, &mem);
                 let mut rrf_val = rrf_scores.get(&id).copied().unwrap_or(0.0);
                 if !bm25_ranks.is_empty()
                     && bm25_rank.is_none()
                     && vector_rank.unwrap_or(999) <= 5
-                    && boost >= 0.06 - 1e-5
+                    && (boost >= 0.06 - 1e-5 || meta_boost >= 0.06 - 1e-5)
                 {
                     rrf_val += 1.0 / (K + 10.0 + vector_rank.unwrap_or(5) as f32);
+                }
+                if meta_boost >= 0.08 - 1e-5 {
+                    rrf_val += (meta_boost / 0.30) * (0.85 / (K + 1.0));
                 }
                 let mut base_score = rrf_val * (K + 1.0) / 2.0;
                 if is_bare_acronym_query && bm25_rank.is_none() && boost >= 0.12 - 1e-5 {
@@ -364,28 +463,34 @@ impl HybridSearchEngine {
                     } else {
                         boost * 0.2
                     };
-                let raw_score = 0.85 * base_score + 0.15 * effective_boost / 0.35;
-                let score = if raw_score.is_finite() {
-                    raw_score.clamp(0.0, 1.0)
+                let raw_score = 0.75 * base_score
+                    + 0.12 * (effective_boost / 0.35)
+                    + 0.13 * (meta_boost / 0.30);
+                let rank_key = if raw_score.is_finite() {
+                    raw_score
                 } else {
                     0.0
                 };
+                let score = rank_key.clamp(0.0, 1.0);
 
-                results.push(ScoredMemory {
-                    memory: mem,
-                    score,
-                    bm25_rank,
-                    vector_rank,
-                });
+                scored_results.push((
+                    rank_key,
+                    ScoredMemory {
+                        memory: mem,
+                        score,
+                        bm25_rank,
+                        vector_rank,
+                    },
+                ));
             }
         }
 
-        // Keep fused ranking in the final score; it is a ranking score, not a probability.
-        results.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.memory.id.cmp(&b.memory.id))
+        // Keep fused ranking via unclamped rank_key so clamped 1.0 hits stay ordered by true rank.
+        scored_results.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.memory.id.cmp(&b.1.memory.id))
         });
+        let mut results: Vec<ScoredMemory> = scored_results.into_iter().map(|(_, m)| m).collect();
         results.truncate(limit);
 
         Ok(results)
@@ -652,6 +757,63 @@ mod tests {
         assert!(
             results.iter().any(|r| r.memory.id == target.id),
             "Digit-bearing ordinal token '10th' should rescue matching record into top 5"
+        );
+    }
+
+    #[test]
+    fn typo_and_filler_query_rescues_tagged_memories_ahead_of_body_mentions() {
+        let storage = Storage::open_in_memory().unwrap();
+        let embedder = ScriptedEmbedder {
+            query_vec: vec![1.0, 0.0],
+        };
+
+        // Incidental wikilink mention in body with higher vector similarity and NO target tag
+        let incidental = MemoryRecord::new(
+            MemoryType::Fact,
+            "Degree Certificate".to_string(),
+            "Issued for [[TTD pilgrim: User]] at university".to_string(),
+            vec!["education".to_string()],
+            0.9,
+            None,
+        );
+        // Explicitly tagged record at lower vector similarity
+        let mut tagged = MemoryRecord::new(
+            MemoryType::Fact,
+            "Family Relative - Prasad".to_string(),
+            "Aadhaar 587069688890 for S Prasad Rao".to_string(),
+            vec!["family".to_string(), "ttd".to_string()],
+            0.9,
+            None,
+        );
+        tagged.entities = vec![crate::models::EntityRecord {
+            name: "relative_role".to_string(),
+            val: "pilgrim".to_string(),
+        }];
+
+        storage
+            .insert_memory(&incidental, Some(&[0.99, 0.141067]))
+            .unwrap();
+        storage
+            .insert_memory(&tagged, Some(&[0.4, 0.916515]))
+            .unwrap();
+
+        // Typo "piligrims" + filler "all" should correct to "pilgrim" and prioritize tagged + entity hit
+        let results = HybridSearchEngine::search(
+            &storage,
+            &embedder,
+            "all piligrims for ttd",
+            None,
+            None,
+            None,
+            5,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].memory.id, tagged.id,
+            "Explicit tag + entity match should outrank incidental body mention even under typo/filler query"
         );
     }
 }

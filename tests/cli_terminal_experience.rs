@@ -361,7 +361,7 @@ fn ui_fixes_banner_no_color_narrow_width_and_groq_slice() {
 
     let ver = f.run(&["--version"]);
     assert!(ver.status.success());
-    assert!(String::from_utf8_lossy(&ver.stdout).contains("0.12.1"));
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("0.12.2"));
 
     f.demo();
     let groq_cfg = f.run(&[

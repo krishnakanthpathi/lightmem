@@ -1039,6 +1039,8 @@ impl LightMem {
             self.storage
                 .count_memories(category, Some(MemoryStatus::Active), as_of)?
                 .max(limit)
+        } else if multi_hop && limit > 0 {
+            limit.saturating_mul(2).max(20)
         } else {
             limit
         };
@@ -1065,22 +1067,38 @@ impl LightMem {
                 }
                 r.memory.matches_metadata_filters(tags, session_id, entity)
             });
-            base_results.truncate(limit);
+            if !multi_hop {
+                base_results.truncate(limit);
+            }
         }
         if !multi_hop || base_results.is_empty() {
             return Ok(base_results);
         }
 
-        let mut seen_ids: HashSet<String> =
-            base_results.iter().map(|r| r.memory.id.clone()).collect();
+        let q_tokens = HybridSearchEngine::extract_query_tokens(input.text);
         let mut expanded = base_results;
+        let mut idx_by_id: HashMap<String, usize> = expanded
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.memory.id.clone(), i))
+            .collect();
+        let mut base_scores: HashMap<String, f32> = expanded
+            .iter()
+            .map(|r| (r.memory.id.clone(), r.score))
+            .collect();
+        let mut rank_meta: HashMap<String, (f32, usize)> = expanded
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.memory.id.clone(), (r.score, i)))
+            .collect();
+        let mut reinforced_bonus: HashMap<String, f32> = HashMap::new();
 
-        let top_candidates: Vec<(String, f32)> = expanded[..expanded.len().min(3)]
+        let top_candidates: Vec<(String, f32)> = expanded[..expanded.len().min(5)]
             .iter()
             .map(|r| (r.memory.id.clone(), r.score))
             .collect();
 
-        for (id, score) in top_candidates {
+        for (id, parent_score) in top_candidates {
             if let Ok(related) = self.storage.traverse_multi_hop(&id, 1) {
                 for rel in related {
                     let memory = &rel.memory;
@@ -1111,10 +1129,35 @@ impl LightMem {
                     if !memory.matches_metadata_filters(tags, session_id, entity) {
                         continue;
                     }
-                    if seen_ids.insert(memory.id.clone()) {
+                    let rel_weight_factor = rel.score.clamp(0.1, 1.5);
+                    if let Some(&existing_idx) = idx_by_id.get(&memory.id) {
+                        if let Some(&orig) = base_scores.get(&memory.id) {
+                            let step_bonus =
+                                (parent_score * 0.14 * rel_weight_factor).clamp(0.02, 0.16);
+                            let total_bonus =
+                                reinforced_bonus.entry(memory.id.clone()).or_insert(0.0);
+                            *total_bonus = (*total_bonus + step_bonus).min(0.20);
+                            let unclamped = orig + *total_bonus;
+                            if let Some(meta) = rank_meta.get_mut(&memory.id) {
+                                meta.0 = unclamped;
+                            }
+                            expanded[existing_idx].score = unclamped.clamp(0.0, 1.0);
+                        }
+                    } else {
+                        let lex_and_meta =
+                            HybridSearchEngine::compute_acronym_and_lexical_boost(
+                                &q_tokens, memory,
+                            ) + HybridSearchEngine::compute_metadata_boost(&q_tokens, memory);
+                        let base_hop = parent_score * 0.55 * rel_weight_factor;
+                        let relevance_bonus = (lex_and_meta * 0.55).min(0.28);
+                        let neighbor_score = (base_hop + relevance_bonus).clamp(0.0, 0.95);
+                        let mem_id = memory.id.clone();
+                        idx_by_id.insert(mem_id.clone(), expanded.len());
+                        base_scores.insert(mem_id.clone(), neighbor_score);
+                        rank_meta.insert(mem_id, (neighbor_score, usize::MAX));
                         expanded.push(ScoredMemory {
                             memory: rel.memory,
-                            score: score * 0.8,
+                            score: neighbor_score,
                             bm25_rank: None,
                             vector_rank: None,
                         });
@@ -1122,7 +1165,19 @@ impl LightMem {
                 }
             }
         }
-        expanded.sort_by(|a, b| b.score.total_cmp(&a.score));
+        expanded.sort_by(|a, b| {
+            let (ak, a_ord) = rank_meta
+                .get(&a.memory.id)
+                .copied()
+                .unwrap_or((a.score, usize::MAX));
+            let (bk, b_ord) = rank_meta
+                .get(&b.memory.id)
+                .copied()
+                .unwrap_or((b.score, usize::MAX));
+            bk.total_cmp(&ak)
+                .then_with(|| a_ord.cmp(&b_ord))
+                .then_with(|| a.memory.id.cmp(&b.memory.id))
+        });
         expanded.truncate(limit);
         Ok(expanded)
     }
@@ -2018,13 +2073,28 @@ impl LightMem {
         limit: usize,
         reranker_override: Option<&str>,
     ) -> Result<AnswerResult> {
+        let synthesis = crate::services::reranker::is_synthesis_query(question);
+        let candidate_limit = if synthesis && limit > 0 {
+            limit.max(20)
+        } else {
+            limit
+        };
         let candidates = self.recall_filtered(
-            question, category, as_of, on_date, tags, session_id, entity, limit, None, false,
+            question,
+            category,
+            as_of,
+            on_date,
+            tags,
+            session_id,
+            entity,
+            candidate_limit,
+            None,
+            synthesis,
         )?;
 
         // Exact entity slot shortcut (when caller did not explicitly request a specific reranker
         // and the query is not a multi-record synthesis/summary prompt).
-        if reranker_override.is_none() && !crate::services::reranker::is_synthesis_query(question) {
+        if reranker_override.is_none() && !synthesis {
             let tokenize = |s: &str| -> Vec<String> {
                 s.to_lowercase()
                     .split(|c: char| !c.is_alphanumeric())

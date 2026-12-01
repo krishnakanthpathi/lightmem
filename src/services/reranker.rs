@@ -995,7 +995,7 @@ pub fn build_answer_prompt(
     synthesis: bool,
 ) -> (&'static str, String) {
     let system_prompt = if synthesis {
-        "Synthesize answer from memories as JSON: {\"answer\": string|null, \"memory_index\": int|[int]|null, \"confidence\": float}. When combining multiple memories or listing multiple items, format \"answer\" as concise bullet points (each starting with \"- \", separated by \"\\n\"). Ground every fact strictly in the memories. If unsupported, answer=null."
+        "Synthesize answer from ALL relevant memories as JSON: {\"answer\": string|null, \"memory_index\": int|[int]|null, \"confidence\": float}. Include every matching item across all provided memories (including tagged or linked entries; never stop at a single partial summary). Format \"answer\" as concise bullet points (each starting with \"- \", separated by \"\\n\"). Ground every fact strictly in the memories. If unsupported, answer=null."
     } else {
         "Answer question using memories as JSON: {\"answer\": string|null, \"memory_index\": int|[int]|null, \"confidence\": float}. Give a concise direct answer for a single fact, or concise bullet points (each starting with \"- \", separated by \"\\n\") if multiple memories or a natural multi-point answer applies. Ground every fact strictly in the memories. If unsupported, answer=null."
     };
@@ -1034,9 +1034,14 @@ impl Reranker for OllamaReranker {
             let title_adds_info = !title_trimmed.is_empty()
                 && title_trimmed != content_trimmed
                 && !content_trimmed.starts_with(title_trimmed);
+            let tags_suffix = if synthesis && !c.memory.tags.is_empty() {
+                format!(" [tags: {}]", c.memory.tags.join(", "))
+            } else {
+                String::new()
+            };
             if synthesis || title_adds_info {
                 memories_block.push_str(&format!(
-                    "[{}] ({} · {}) {}\n",
+                    "[{}] ({} · {}){tags_suffix} {}\n",
                     idx,
                     c.memory.category.as_str(),
                     title_trimmed,
@@ -1049,7 +1054,7 @@ impl Reranker for OllamaReranker {
 
         let (system_prompt, user_prompt) =
             build_answer_prompt(&memories_block, question, synthesis);
-        let max_tokens = if synthesis { 512 } else { 384 };
+        let max_tokens = if synthesis { 1024 } else { 384 };
         let raw_response =
             self.request_json_completion(&model_name, system_prompt, &user_prompt, max_tokens)?;
 
@@ -1196,27 +1201,34 @@ pub(crate) fn is_synthesis_query(question: &str) -> bool {
         return true;
     }
 
-    if [
-        " list all ",
-        " list my ",
-        " list the ",
-        " all my ",
-        " all of my ",
-        " all the ",
-        " what are my ",
-        " what are the ",
-        " what are all ",
-        " which are my ",
-        " which are the ",
-        " show me all ",
-        " show my ",
-        " tell me about my ",
-        " tell me about all ",
-        " describe my ",
-        " explain my ",
-    ]
-    .iter()
-    .any(|phrase| padded.contains(phrase))
+    if lower.starts_with("list ")
+        || lower.starts_with("all ")
+        || lower.starts_with("who are ")
+        || lower.starts_with("which are ")
+        || lower.starts_with("name all ")
+        || [
+            " list all ",
+            " list my ",
+            " list the ",
+            " all my ",
+            " all of my ",
+            " all of the ",
+            " all the ",
+            " who are ",
+            " what are my ",
+            " what are the ",
+            " what are all ",
+            " which are my ",
+            " which are the ",
+            " show me all ",
+            " show my ",
+            " tell me about my ",
+            " tell me about all ",
+            " describe my ",
+            " explain my ",
+        ]
+        .iter()
+        .any(|phrase| padded.contains(phrase))
     {
         return true;
     }
@@ -1354,10 +1366,17 @@ fn is_synthesis_grounded(answer: &str, gated: &[&ScoredMemory]) -> bool {
     for c in gated {
         corpus_tokens.extend(content_tokens(&c.memory.content));
         corpus_tokens.extend(content_tokens(&c.memory.title));
+        for tag in &c.memory.tags {
+            corpus_tokens.extend(content_tokens(tag));
+        }
         corpus_tokens.insert(c.memory.category.as_str().to_lowercase());
         corpus_text.push_str(&c.memory.title);
         corpus_text.push(' ');
         corpus_text.push_str(&c.memory.content);
+        if !c.memory.tags.is_empty() {
+            corpus_text.push(' ');
+            corpus_text.push_str(&c.memory.tags.join(" "));
+        }
         corpus_text.push('\n');
     }
 
@@ -2143,6 +2162,9 @@ mod tests {
         assert!(is_synthesis_query("what are the offer job i have"));
         assert!(is_synthesis_query("what offers do i have"));
         assert!(is_synthesis_query("which certifications have i completed"));
+        assert!(is_synthesis_query("all pilgrims for ttd"));
+        assert!(is_synthesis_query("who are the TTD pilgrims"));
+        assert!(is_synthesis_query("list pilgrims for ttd"));
         assert!(!is_synthesis_query("what is my pan"));
         assert!(!is_synthesis_query("what port does redis use"));
 

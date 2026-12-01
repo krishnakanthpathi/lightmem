@@ -10,8 +10,15 @@ use crate::services::embeddings::{
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+pub struct Bm25HybridResult {
+    pub ranked_ids: Vec<(String, f32)>,
+    pub corrected_query: Option<String>,
+    pub resolved_tokens: Vec<String>,
+}
 
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
@@ -2784,87 +2791,180 @@ impl Storage {
         as_of: Option<DateTime<Utc>>,
         limit: usize,
     ) -> Result<Vec<(String, f32)>> {
-        let clean_query = sanitize_fts5_query(query);
-        if clean_query.trim().is_empty() {
+        let tokens = extract_clean_fts_tokens(query);
+        if tokens.is_empty() {
             return Ok(Vec::new());
         }
 
         let conn = self.lock_conn()?;
         let _ = expire_due_conn(&conn);
-        let mut sql = String::from(
-            r#"
-            SELECT m.id, bm25(memories_fts) as rank
-            FROM memories_fts f
-            JOIN memories m ON m.id = f.id
-            WHERE memories_fts MATCH ?1
-            "#,
-        );
 
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(clean_query)];
+        let and_expr = format_fts5_and_expr(&tokens);
+        let mut results = run_fts5_bm25_query(&conn, &and_expr, category, status, as_of, limit)?;
 
-        if let Some(cat) = category {
-            params_vec.push(Box::new(cat.as_str().to_string()));
-            sql.push_str(&format!(" AND m.category = ?{}", params_vec.len()));
-        }
-
-        if let Some(as_of_dt) = as_of {
-            let as_of_str = as_of_dt.to_rfc3339();
-            params_vec.push(Box::new(as_of_str.clone()));
-            sql.push_str(&format!(" AND m.created_at <= ?{}", params_vec.len()));
-            params_vec.push(Box::new(as_of_str));
-            sql.push_str(&format!(
-                " AND ((m.status = 'active' AND m.expired_at IS NULL) OR (m.expired_at IS NOT NULL AND m.expired_at > ?{}))",
-                params_vec.len()
-            ));
-        } else if let Some(st) = status {
-            params_vec.push(Box::new(st.as_str().to_string()));
-            sql.push_str(&format!(" AND m.status = ?{}", params_vec.len()));
-        }
-
-        sql.push_str(" ORDER BY rank ASC");
-
-        if limit > 0 {
-            params_vec.push(Box::new(limit as i64));
-            sql.push_str(&format!(" LIMIT ?{}", params_vec.len()));
-        }
-
-        let mut stmt = conn.prepare(&sql)?;
-        let param_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
-        let rows = stmt.query_map(param_refs.as_slice(), |row| {
-            let id: String = row.get(0)?;
-            let rank: f64 = row.get(1)?;
-            Ok((id, rank as f32))
-        })?;
-
-        let mut results = Vec::new();
-        for r in rows {
-            results.push(r?);
-        }
-        drop(param_refs);
-        if results.is_empty() {
-            let clean_fallback = sanitize_fts5_query(query);
-            let tokens: Vec<&str> = clean_fallback.split_whitespace().collect();
-            if (3..=6).contains(&tokens.len()) {
+        if results.is_empty() && tokens.len() >= 2 {
+            let unique_tokens = dedup_tokens(&tokens, 8);
+            if unique_tokens.len() >= 3 {
                 let mut pairs = Vec::new();
-                for i in 0..tokens.len() {
-                    for j in (i + 1)..tokens.len() {
-                        pairs.push(format!("({} {})", tokens[i], tokens[j]));
+                for i in 0..unique_tokens.len() {
+                    for j in (i + 1)..unique_tokens.len() {
+                        pairs.push(format!(
+                            "(\"{}\"* \"{}\"*)",
+                            unique_tokens[i], unique_tokens[j]
+                        ));
                     }
                 }
-                params_vec[0] = Box::new(pairs.join(" OR "));
-                let fallback_refs: Vec<&dyn rusqlite::ToSql> =
-                    params_vec.iter().map(|p| p.as_ref()).collect();
-                let fallback_rows = stmt.query_map(fallback_refs.as_slice(), |row| {
-                    let id: String = row.get(0)?;
-                    let rank: f64 = row.get(1)?;
-                    Ok((id, rank as f32))
-                })?;
-                for r in fallback_rows {
-                    results.push(r?);
-                }
+                results = run_fts5_bm25_query(
+                    &conn,
+                    &pairs.join(" OR "),
+                    category,
+                    status,
+                    as_of,
+                    limit,
+                )?;
+            }
+            if results.is_empty() && !unique_tokens.is_empty() {
+                let or_expr = format_fts5_or_expr(&unique_tokens);
+                results = run_fts5_bm25_query(&conn, &or_expr, category, status, as_of, limit)?;
             }
         }
         Ok(results)
+    }
+
+    /// Hybrid-search BM25 pass: resolves typos against vault vocabulary, runs weighted FTS5 AND,
+    /// and supplements with qualified multi-token/metadata OR and entity-table matches.
+    pub fn search_bm25_hybrid(
+        &self,
+        query: &str,
+        category: Option<MemoryType>,
+        status: Option<MemoryStatus>,
+        as_of: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> Result<Bm25HybridResult> {
+        let raw_tokens = extract_clean_fts_tokens(query);
+        if raw_tokens.is_empty() {
+            return Ok(Bm25HybridResult {
+                ranked_ids: Vec::new(),
+                corrected_query: None,
+                resolved_tokens: Vec::new(),
+            });
+        }
+
+        let conn = self.lock_conn()?;
+        let _ = expire_due_conn(&conn);
+
+        let corrections = resolve_fuzzy_query_tokens(&conn, &raw_tokens, category, status, as_of)?;
+        let resolved_tokens: Vec<String> = raw_tokens
+            .iter()
+            .map(|t| {
+                let low = t.to_ascii_lowercase();
+                corrections.get(&low).cloned().unwrap_or(low)
+            })
+            .collect();
+        let corrected_query = if corrections.is_empty() {
+            None
+        } else {
+            Some(rewrite_query_with_corrections(query, &corrections))
+        };
+
+        let and_expr = format_fts5_and_expr(&resolved_tokens);
+        let mut ranked_ids = run_fts5_bm25_query(&conn, &and_expr, category, status, as_of, limit)?;
+        let mut seen: HashSet<String> = ranked_ids.iter().map(|(id, _)| id.clone()).collect();
+
+        if ranked_ids.len() < limit && !resolved_tokens.is_empty() {
+            let unique_tokens = dedup_tokens(&resolved_tokens, 12);
+            let pool_limit = limit.saturating_mul(3).max(120);
+            let mut candidate_scores: HashMap<String, f32> = HashMap::new();
+
+            if unique_tokens.len() >= 2 {
+                let or_expr = format_fts5_or_expr(&unique_tokens);
+                for (id, score) in
+                    run_fts5_bm25_query(&conn, &or_expr, category, status, as_of, pool_limit)?
+                {
+                    if !seen.contains(&id) {
+                        candidate_scores.entry(id).or_insert(score);
+                    }
+                }
+            }
+
+            // Include entity-table hits (memories_fts does not index memory_entities)
+            for id in find_matching_entity_memory_ids(
+                &conn,
+                &unique_tokens,
+                category,
+                status,
+                as_of,
+                pool_limit,
+            )? {
+                if !seen.contains(&id) {
+                    candidate_scores.entry(id).or_insert(0.0);
+                }
+            }
+
+            if !candidate_scores.is_empty() {
+                let cand_ids: Vec<String> = candidate_scores.keys().cloned().collect();
+                let mut qualified: Vec<(bool, usize, f32, String)> = Vec::new();
+                for chunk in cand_ids.chunks(400) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let sql = format!(
+                        "SELECT id, title, content, tags FROM memories WHERE id IN ({})",
+                        placeholders
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (id, title, content, tags_raw) = row?;
+                        let ents = load_entities_for_id(&conn, &id)?;
+                        let (matched_count, high_signal) = score_token_coverage(
+                            &unique_tokens,
+                            &title,
+                            &content,
+                            &tags_raw,
+                            &ents,
+                        );
+                        // Prevent a single generic content-only word from hijacking vector Rank 1
+                        if unique_tokens.len() >= 2 && matched_count < 2 && !high_signal {
+                            continue;
+                        }
+                        if matched_count == 0 {
+                            continue;
+                        }
+                        let bm25_rank = candidate_scores.get(&id).copied().unwrap_or(0.0);
+                        qualified.push((high_signal, matched_count, bm25_rank, id));
+                    }
+                }
+
+                qualified.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.2.total_cmp(&b.2))
+                        .then_with(|| a.3.cmp(&b.3))
+                });
+                for (_, _, bm25_rank, id) in qualified {
+                    if ranked_ids.len() >= limit {
+                        break;
+                    }
+                    if seen.insert(id.clone()) {
+                        ranked_ids.push((id, bm25_rank));
+                    }
+                }
+            }
+        }
+
+        Ok(Bm25HybridResult {
+            ranked_ids,
+            corrected_query,
+            resolved_tokens,
+        })
     }
 
     pub fn get_candidate_vectors(
@@ -3143,14 +3243,17 @@ fn deserialize_f32_slice(bytes: &[u8]) -> Vec<f32> {
     out
 }
 
-fn sanitize_fts5_query(query: &str) -> String {
-    const STOPWORDS: &[&str] = &[
-        "what", "which", "who", "where", "when", "why", "how", "is", "are", "was", "were", "does",
-        "do", "did", "the", "a", "an", "in", "on", "at", "to", "for", "of", "with", "by", "from",
-        "as", "and", "or", "my", "me", "our", "your", "use", "uses", "used", "run", "runs",
-        "running", "please", "tell",
-    ];
+const FTS_STOPWORDS: &[&str] = &[
+    "what", "which", "who", "where", "when", "why", "how", "is", "are", "was", "were", "does",
+    "do", "did", "the", "a", "an", "in", "on", "at", "to", "for", "of", "with", "by", "from", "as",
+    "and", "or", "my", "me", "our", "your", "use", "uses", "used", "run", "runs", "running",
+    "please", "tell", "all", "any", "every", "show", "give", "get", "find", "about", "them",
+    "these", "those", "their", "there", "here", "have", "has", "had", "can", "could", "would",
+    "should", "will", "shall", "may", "might", "without", "into", "onto", "than", "then", "also",
+    "just", "only",
+];
 
+fn extract_clean_fts_tokens(query: &str) -> Vec<String> {
     let raw_tokens: Vec<&str> = query
         .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
         .map(|w| w.trim_matches(|c: char| c == '-' || c == '_'))
@@ -3160,20 +3263,462 @@ fn sanitize_fts5_query(query: &str) -> String {
     let filtered: Vec<&str> = raw_tokens
         .iter()
         .copied()
-        .filter(|t| !STOPWORDS.contains(&t.to_ascii_lowercase().as_str()))
+        .filter(|t| !FTS_STOPWORDS.contains(&t.to_ascii_lowercase().as_str()))
         .collect();
 
-    let active_tokens = if filtered.is_empty() {
+    let active = if filtered.is_empty() {
         raw_tokens
     } else {
         filtered
     };
+    active.into_iter().map(|s| s.to_string()).collect()
+}
 
-    active_tokens
-        .into_iter()
+fn dedup_tokens(tokens: &[String], max_len: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tok in tokens {
+        let low = tok.to_ascii_lowercase();
+        if seen.insert(low.clone()) {
+            out.push(low);
+            if out.len() >= max_len {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn format_fts5_and_expr(tokens: &[String]) -> String {
+    tokens
+        .iter()
         .map(|clean| format!("\"{}\"*", clean))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn format_fts5_or_expr(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|clean| format!("\"{}\"*", clean))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn sanitize_fts5_query(query: &str) -> String {
+    let tokens = extract_clean_fts_tokens(query);
+    format_fts5_and_expr(&tokens)
+}
+
+fn append_scoped_filters(
+    sql: &mut String,
+    params_vec: &mut Vec<Box<dyn rusqlite::ToSql>>,
+    alias: &str,
+    category: Option<MemoryType>,
+    status: Option<MemoryStatus>,
+    as_of: Option<DateTime<Utc>>,
+) {
+    if let Some(cat) = category {
+        params_vec.push(Box::new(cat.as_str().to_string()));
+        sql.push_str(&format!(" AND {alias}.category = ?{}", params_vec.len()));
+    }
+    if let Some(as_of_dt) = as_of {
+        let as_of_str = as_of_dt.to_rfc3339();
+        params_vec.push(Box::new(as_of_str.clone()));
+        sql.push_str(&format!(" AND {alias}.created_at <= ?{}", params_vec.len()));
+        params_vec.push(Box::new(as_of_str));
+        sql.push_str(&format!(
+            " AND (({alias}.status = 'active' AND {alias}.expired_at IS NULL) OR ({alias}.expired_at IS NOT NULL AND {alias}.expired_at > ?{}))",
+            params_vec.len()
+        ));
+    } else if let Some(st) = status {
+        params_vec.push(Box::new(st.as_str().to_string()));
+        sql.push_str(&format!(" AND {alias}.status = ?{}", params_vec.len()));
+    }
+}
+
+fn run_fts5_bm25_query(
+    conn: &Connection,
+    fts_expr: &str,
+    category: Option<MemoryType>,
+    status: Option<MemoryStatus>,
+    as_of: Option<DateTime<Utc>>,
+    limit: usize,
+) -> Result<Vec<(String, f32)>> {
+    if fts_expr.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    // Weight title (2.5) and tags (2.5) above raw content (1.0); id is UNINDEXED (0.0).
+    let mut sql = String::from(
+        r#"
+        SELECT m.id, bm25(memories_fts, 0.0, 2.5, 1.0, 2.5) as rank
+        FROM memories_fts f
+        JOIN memories m ON m.id = f.id
+        WHERE memories_fts MATCH ?1
+        "#,
+    );
+    let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(fts_expr.to_string())];
+    append_scoped_filters(&mut sql, &mut params_vec, "m", category, status, as_of);
+    sql.push_str(" ORDER BY rank ASC");
+    if limit > 0 {
+        params_vec.push(Box::new(limit as i64));
+        sql.push_str(&format!(" LIMIT ?{}", params_vec.len()));
+    }
+
+    let mut stmt = conn.prepare(&sql)?;
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
+    let rows = stmt.query_map(param_refs.as_slice(), |row| {
+        let id: String = row.get(0)?;
+        let rank: f64 = row.get(1)?;
+        Ok((id, rank as f32))
+    })?;
+    let mut results = Vec::new();
+    for r in rows {
+        results.push(r?);
+    }
+    Ok(results)
+}
+
+fn find_matching_entity_memory_ids(
+    conn: &Connection,
+    tokens: &[String],
+    category: Option<MemoryType>,
+    status: Option<MemoryStatus>,
+    as_of: Option<DateTime<Utc>>,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let useful: Vec<String> = tokens
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| t.len() >= 3)
+        .collect();
+    if useful.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sql = String::from(
+        "SELECT DISTINCT e.memory_id FROM memory_entities e JOIN memories m ON m.id = e.memory_id WHERE (",
+    );
+    let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    for (idx, tok) in useful.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(" OR ");
+        }
+        params_vec.push(Box::new(format!("%{}%", tok)));
+        let p = params_vec.len();
+        sql.push_str(&format!(
+            "LOWER(e.entity_name) LIKE ?{p} OR LOWER(e.entity_val) LIKE ?{p}"
+        ));
+    }
+    sql.push(')');
+    append_scoped_filters(&mut sql, &mut params_vec, "m", category, status, as_of);
+    if limit > 0 {
+        params_vec.push(Box::new(limit as i64));
+        sql.push_str(&format!(" LIMIT ?{}", params_vec.len()));
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
+    let rows = stmt.query_map(param_refs.as_slice(), |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn damerau_levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let n = a_chars.len();
+    let m = b_chars.len();
+    if n.abs_diff(m) > max_dist {
+        return None;
+    }
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        let mut row_min = usize::MAX;
+        for j in 1..=m {
+            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+            let mut val = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1
+                && j > 1
+                && a_chars[i - 1] == b_chars[j - 2]
+                && a_chars[i - 2] == b_chars[j - 1]
+            {
+                val = val.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = val;
+            row_min = row_min.min(val);
+        }
+        if row_min > max_dist + 1 {
+            return None;
+        }
+    }
+    let dist = d[n][m];
+    (dist <= max_dist).then_some(dist)
+}
+
+fn resolve_fuzzy_query_tokens(
+    conn: &Connection,
+    tokens: &[String],
+    category: Option<MemoryType>,
+    status: Option<MemoryStatus>,
+    as_of: Option<DateTime<Utc>>,
+) -> Result<HashMap<String, String>> {
+    let mut missing = Vec::new();
+    for raw in tokens {
+        let low = raw.to_ascii_lowercase();
+        if low.chars().count() < 6 || low.chars().any(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let expr = format!("\"{}\"*", low);
+        let has_fts = !run_fts5_bm25_query(conn, &expr, category, status, as_of, 1)?.is_empty();
+        if has_fts {
+            continue;
+        }
+        let has_ent = !find_matching_entity_memory_ids(
+            conn,
+            std::slice::from_ref(&low),
+            category,
+            status,
+            as_of,
+            1,
+        )?
+        .is_empty();
+        if !has_ent && !missing.contains(&low) {
+            missing.push(low);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    // Build vault vocabulary (word -> (doc_freq, in_title_tag_or_entity))
+    let mut vocab: HashMap<String, (usize, bool)> = HashMap::new();
+    let mut sql = String::from("SELECT id, title, content, tags FROM memories m WHERE 1=1");
+    let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    append_scoped_filters(&mut sql, &mut params_vec, "m", category, status, as_of);
+    let mut stmt = conn.prepare(&sql)?;
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
+    let rows = stmt.query_map(param_refs.as_slice(), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (id, title, content, tags_raw) = row?;
+        let mut mem_words: HashMap<String, bool> = HashMap::new();
+        for w in title
+            .split(|c: char| !c.is_alphanumeric())
+            .chain(tags_raw.split(|c: char| !c.is_alphanumeric()))
+        {
+            let lw = w.to_ascii_lowercase();
+            if lw.chars().count() >= 4 && !lw.chars().any(|c| c.is_ascii_digit()) {
+                mem_words.insert(lw, true);
+            }
+        }
+        for w in content.split(|c: char| !c.is_alphanumeric()) {
+            let lw = w.to_ascii_lowercase();
+            if lw.chars().count() >= 4 && !lw.chars().any(|c| c.is_ascii_digit()) {
+                mem_words.entry(lw).or_insert(false);
+            }
+        }
+        for ent in load_entities_for_id(conn, &id)? {
+            for w in ent
+                .name
+                .split(|c: char| !c.is_alphanumeric())
+                .chain(ent.val.split(|c: char| !c.is_alphanumeric()))
+            {
+                let lw = w.to_ascii_lowercase();
+                if lw.chars().count() >= 4 && !lw.chars().any(|c| c.is_ascii_digit()) {
+                    mem_words.insert(lw, true);
+                }
+            }
+        }
+        for (word, is_prio) in mem_words {
+            let entry = vocab.entry(word).or_insert((0, false));
+            entry.0 += 1;
+            entry.1 |= is_prio;
+        }
+    }
+
+    let mut corrections = HashMap::new();
+    for miss in missing {
+        let miss_len = miss.chars().count();
+        let max_dist = if miss_len >= 8 { 2 } else { 1 };
+        let miss_first = miss.chars().next();
+        let miss_stem = (miss_len >= 5).then(|| miss.strip_suffix('s')).flatten();
+
+        let mut best: Option<(usize, bool, bool, usize, String)> = None;
+        for (cand, &(doc_freq, is_prio)) in &vocab {
+            if cand.chars().next() != miss_first {
+                continue;
+            }
+            let direct_dist = damerau_levenshtein_bounded(&miss, cand, max_dist);
+            let stem_dist = miss_stem.and_then(|s| damerau_levenshtein_bounded(s, cand, 1));
+            let (dist, used_stem) = match (direct_dist, stem_dist) {
+                (Some(d), _) => (d, false),
+                (None, Some(sd)) => (sd, true),
+                (None, None) => continue,
+            };
+            let key = (
+                dist,
+                used_stem,
+                !is_prio,
+                std::cmp::Reverse(doc_freq),
+                cand.clone(),
+            );
+            let replace = match &best {
+                None => true,
+                Some((bd, bs, bnp, bdf, bc)) => {
+                    (key.0, key.1, key.2, key.3 .0, &key.4) < (*bd, *bs, *bnp, *bdf, bc)
+                }
+            };
+            if replace {
+                best = Some((dist, used_stem, !is_prio, doc_freq, cand.clone()));
+            }
+        }
+        if let Some((_, _, _, _, cand)) = best {
+            corrections.insert(miss, cand);
+        }
+    }
+    Ok(corrections)
+}
+
+fn rewrite_query_with_corrections(query: &str, corrections: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut buf = String::new();
+    for ch in query.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            buf.push(ch);
+        } else {
+            if !buf.is_empty() {
+                let low = buf.to_ascii_lowercase();
+                if let Some(repl) = corrections.get(&low) {
+                    out.push_str(repl);
+                } else {
+                    out.push_str(&buf);
+                }
+                buf.clear();
+            }
+            out.push(ch);
+        }
+    }
+    if !buf.is_empty() {
+        let low = buf.to_ascii_lowercase();
+        if let Some(repl) = corrections.get(&low) {
+            out.push_str(repl);
+        } else {
+            out.push_str(&buf);
+        }
+    }
+    out
+}
+
+fn token_matches_word(word: &str, tok: &str) -> bool {
+    if word == tok {
+        return true;
+    }
+    if tok.len() >= 3 && word.starts_with(tok) {
+        return true;
+    }
+    if tok.len() >= 5 {
+        if let Some(stem) = tok.strip_suffix('s') {
+            if word == stem || word.starts_with(stem) {
+                return true;
+            }
+        }
+    }
+    if word.len() >= 5 {
+        if let Some(wstem) = word.strip_suffix('s') {
+            if wstem == tok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn score_token_coverage(
+    tokens: &[String],
+    title: &str,
+    content: &str,
+    tags_raw: &str,
+    entities: &[EntityRecord],
+) -> (usize, bool) {
+    let parsed_tags: Vec<String> = serde_json::from_str::<Vec<String>>(tags_raw)
+        .unwrap_or_else(|_| {
+            tags_raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let title_words: Vec<String> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    let content_words: Vec<String> = content
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    let entity_words: Vec<String> = entities
+        .iter()
+        .flat_map(|e| {
+            e.name
+                .split(|c: char| !c.is_alphanumeric())
+                .chain(e.val.split(|c: char| !c.is_alphanumeric()))
+        })
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+
+    let mut matched = 0usize;
+    let mut high_signal = false;
+
+    for tok in tokens {
+        let sub_toks: Vec<&str> = tok
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let check_tok = |words: &[String]| -> bool {
+            sub_toks
+                .iter()
+                .all(|st| words.iter().any(|w| token_matches_word(w, st)))
+        };
+
+        let in_tag = parsed_tags
+            .iter()
+            .any(|t| t == tok || t.starts_with(&format!("{tok}-")));
+        let in_title = check_tok(&title_words);
+        let in_entity = check_tok(&entity_words);
+        let in_content = check_tok(&content_words);
+
+        if in_tag || in_title || in_entity || in_content {
+            matched += 1;
+            if in_tag || in_title || in_entity || tok.chars().any(|c| c.is_ascii_digit()) {
+                high_signal = true;
+            }
+        }
+    }
+    (matched, high_signal)
 }
 
 fn conn_settings(storage: &Storage) -> Result<()> {
@@ -3805,6 +4350,84 @@ mod fts_tests {
             .unwrap();
         assert!(!q2_hits.is_empty());
         assert_eq!(q2_hits[0].0, mem_redis.id);
+    }
+
+    #[test]
+    fn test_search_bm25_hybrid_handles_typos_long_queries_and_entities() {
+        let storage = Storage::open_in_memory().unwrap();
+
+        let mut mem_pilgrim = MemoryRecord::new(
+            MemoryType::Fact,
+            "TTD Pilgrim Consolidation".to_string(),
+            "Family pilgrims with Aadhaar details.".to_string(),
+            vec!["ttd".to_string(), "family".to_string()],
+            1.0,
+            None,
+        );
+        mem_pilgrim.entities = vec![EntityRecord {
+            name: "mavayya_aadhaar".to_string(),
+            val: "589385988894".to_string(),
+        }];
+        let mem_rel = MemoryRecord::new(
+            MemoryType::Fact,
+            "Family Relative - Prasad".to_string(),
+            "Aadhaar 587069688890 DOB 1959-11-01".to_string(),
+            vec!["ttd".to_string(), "relatives".to_string()],
+            1.0,
+            None,
+        );
+        let mem_noise = MemoryRecord::new(
+            MemoryType::Fact,
+            "Shopping Note".to_string(),
+            "Generic checklist item".to_string(),
+            vec![],
+            0.9,
+            None,
+        );
+
+        storage.insert_memory(&mem_pilgrim, None).unwrap();
+        storage.insert_memory(&mem_rel, None).unwrap();
+        storage.insert_memory(&mem_noise, None).unwrap();
+
+        // 1. Typo "piligrims" auto-corrects to "pilgrims"
+        let typo_res = storage
+            .search_bm25_hybrid(
+                "all piligrims for ttd",
+                None,
+                Some(MemoryStatus::Active),
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            typo_res.corrected_query.as_deref(),
+            Some("all pilgrims for ttd")
+        );
+        assert!(typo_res
+            .ranked_ids
+            .iter()
+            .any(|(id, _)| id == &mem_pilgrim.id));
+        assert!(typo_res.ranked_ids.iter().any(|(id, _)| id == &mem_rel.id));
+
+        // 2. Long >6-token query still finds partial multi-token + entity matches
+        let long_res = storage
+            .search_bm25_hybrid(
+                "list all pilgrims for ttd with name dob age gender aadhaar mavayya",
+                None,
+                Some(MemoryStatus::Active),
+                None,
+                10,
+            )
+            .unwrap();
+        assert!(long_res
+            .ranked_ids
+            .iter()
+            .any(|(id, _)| id == &mem_pilgrim.id));
+        assert!(long_res.ranked_ids.iter().any(|(id, _)| id == &mem_rel.id));
+        assert!(!long_res
+            .ranked_ids
+            .iter()
+            .any(|(id, _)| id == &mem_noise.id));
     }
 
     #[test]
