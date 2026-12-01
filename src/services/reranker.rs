@@ -113,7 +113,8 @@ fn download_file_atomic(url: &str, dest: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
-    let response = ureq::get(url)
+    let response = crate::services::http::http_agent()
+        .get(url)
         .timeout(Duration::from_secs(300))
         .call()
         .map_err(|e| anyhow::anyhow!("Failed to download {}: {}", url, e))?;
@@ -759,7 +760,9 @@ impl OllamaReranker {
 
         // 1. Try standard OpenAI-compatible `/v1/models` endpoint
         let v1_models_url = format!("{}/v1/models", self.ollama_url);
-        let mut req = ureq::get(&v1_models_url).timeout(timeout);
+        let mut req = crate::services::http::http_agent()
+            .get(&v1_models_url)
+            .timeout(timeout);
         if let Some(ref key) = self.api_key {
             req = req.set(
                 "Authorization",
@@ -783,7 +786,9 @@ impl OllamaReranker {
 
         // 2. Fallback: query Ollama-specific `/api/tags`
         let tags_url = format!("{}/api/tags", self.ollama_url);
-        let mut req_tags = ureq::get(&tags_url).timeout(timeout);
+        let mut req_tags = crate::services::http::http_agent()
+            .get(&tags_url)
+            .timeout(timeout);
         if let Some(ref key) = self.api_key {
             req_tags = req_tags.set(
                 "Authorization",
@@ -848,7 +853,9 @@ impl OllamaReranker {
         });
 
         let send_chat = |payload: serde_json::Value| {
-            let mut req = ureq::post(&chat_url).timeout(Duration::from_secs(30));
+            let mut req = crate::services::http::http_agent()
+                .post(&chat_url)
+                .timeout(Duration::from_secs(30));
             if let Some(ref key) = self.api_key {
                 req = req.set(
                     "Authorization",
@@ -906,7 +913,9 @@ impl OllamaReranker {
                 let gen_url = format!("{}/api/generate", self.ollama_url);
                 let gen_prompt = format!("{}\n\n{}", system_prompt, user_prompt);
                 let send_generate = |with_think_flag: bool| {
-                    let mut fallback_req = ureq::post(&gen_url).timeout(Duration::from_secs(30));
+                    let mut fallback_req = crate::services::http::http_agent()
+                        .post(&gen_url)
+                        .timeout(Duration::from_secs(30));
                     if let Some(ref key) = self.api_key {
                         fallback_req = fallback_req.set(
                             "Authorization",

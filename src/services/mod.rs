@@ -5,6 +5,7 @@ pub mod embeddings;
 pub mod exporter;
 pub mod graph_view;
 pub mod history;
+pub mod http;
 pub mod importer;
 #[cfg(feature = "mcp")]
 pub mod mcp;

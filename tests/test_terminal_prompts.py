@@ -272,6 +272,31 @@ class TerminalPrompts(unittest.TestCase):
         self.assertNotIn('Save this memory?', stdout_data.decode(errors='replace'))
         self.assertIn('Save this memory?', stderr_data.decode(errors='replace'))
 
+    def test_config_edit_cloud_provider_prompts_and_preserves_custom_model(self):
+        subprocess.run(
+            [
+                str(BINARY), '--db', str(self.db), 'config',
+                '--backend', 'hash',
+                '--preset', 'groq',
+                '--answer-model', 'groq:openai/gpt-oss-120b',
+                '--model-api-key', 'gsk_dummy_key_for_test',
+                '--yes', '--json',
+            ],
+            env=self.env, cwd=self.root, check=True, capture_output=True,
+        )
+        # Choosing Groq in `config --edit` offers current custom model as default & allows changing it.
+        code, output = self.interact(['config', '--edit'], [
+            ('Choose [1-5]', '2\n'),
+            ('Answer engine', '3\n'),
+            ('Model name [openai/gpt-oss-120b]:', 'openai/gpt-oss-20b\n'),
+            ('Save these shared settings', 'y\n'),
+        ])
+        self.assertEqual(code, 0, output)
+        cfg = json.loads(self.config.read_text())
+        model_val = cfg.get('openai_model') or cfg.get('reranker')
+        self.assertEqual(model_val, 'groq:openai/gpt-oss-20b')
+        self.assertFalse(self.db.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

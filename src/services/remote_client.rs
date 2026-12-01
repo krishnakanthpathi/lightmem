@@ -130,7 +130,7 @@ impl RemoteClient {
     pub fn health(&self) -> Result<serde_json::Value> {
         let url = format!("{}/v1/health", self.base_url);
         let resp = self
-            .apply_auth(ureq::get(&url))
+            .apply_auth(crate::services::http::http_agent().get(&url))
             .call()
             .map_err(|e| self.map_ureq_error(e))?;
         let json: serde_json::Value = resp
@@ -142,7 +142,7 @@ impl RemoteClient {
     pub fn stats(&self) -> Result<StorageStats> {
         let url = format!("{}/v1/stats", self.base_url);
         let resp = self
-            .apply_auth(ureq::get(&url))
+            .apply_auth(crate::services::http::http_agent().get(&url))
             .call()
             .map_err(|e| self.map_ureq_error(e))?;
         let stats: StorageStats = resp
@@ -158,7 +158,7 @@ impl RemoteClient {
     pub fn remember_detailed(&self, req: &RememberRequest) -> Result<RememberResponse> {
         let url = format!("{}/v1/remember", self.base_url);
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(req)
             .map_err(|e| self.map_ureq_error(e))?;
         let record: RememberResponse = resp
@@ -170,7 +170,7 @@ impl RemoteClient {
     pub fn recall(&self, req: &RecallRequest) -> Result<Vec<ScoredMemory>> {
         let url = format!("{}/v1/recall", self.base_url);
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(req)
             .map_err(|e| self.map_ureq_error(e))?;
         let results: Vec<ScoredMemory> = resp
@@ -182,7 +182,7 @@ impl RemoteClient {
     pub fn answer(&self, req: &AnswerRequest) -> Result<AnswerResult> {
         let url = format!("{}/v1/answer", self.base_url);
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(req)
             .map_err(|e| self.map_ureq_error(e))?;
         let answer: AnswerResult = resp
@@ -275,7 +275,7 @@ impl RemoteClient {
         }
 
         let resp = self
-            .apply_auth(ureq::get(&url))
+            .apply_auth(crate::services::http::http_agent().get(&url))
             .call()
             .map_err(|e| self.map_ureq_error(e))?;
         let paginated: PaginatedMemories = resp
@@ -286,7 +286,9 @@ impl RemoteClient {
 
     pub fn get(&self, term: &str) -> Result<Option<MemoryRecord>> {
         let url = format!("{}/v1/get?term={}", self.base_url, query_encode(term));
-        let res = self.apply_auth(ureq::get(&url)).call();
+        let res = self
+            .apply_auth(crate::services::http::http_agent().get(&url))
+            .call();
         match res {
             Ok(resp) => {
                 let record: MemoryRecord = resp
@@ -307,7 +309,7 @@ impl RemoteClient {
             hard,
         };
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(&payload)
             .map_err(|e| self.map_ureq_error(e))?;
         let val: serde_json::Value = resp
@@ -328,7 +330,7 @@ impl RemoteClient {
             hard,
         };
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(&payload)
             .map_err(|e| self.map_ureq_error(e))?;
         let val: serde_json::Value = resp
@@ -340,7 +342,7 @@ impl RemoteClient {
     pub fn update(&self, req: &UpdateRequest) -> Result<MemoryRecord> {
         let url = format!("{}/v1/update", self.base_url);
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(req)
             .map_err(|e| self.map_ureq_error(e))?;
         resp.into_json()
@@ -353,7 +355,7 @@ impl RemoteClient {
             url.push_str(&format!("?q={}", query_encode(q)));
         }
         let resp = self
-            .apply_auth(ureq::get(&url))
+            .apply_auth(crate::services::http::http_agent().get(&url))
             .call()
             .map_err(|e| self.map_ureq_error(e))?;
         let items: Vec<serde_json::Value> = resp
@@ -375,7 +377,7 @@ impl RemoteClient {
             url.push_str(&format!("?name={}", query_encode(n)));
         }
         let resp = self
-            .apply_auth(ureq::get(&url))
+            .apply_auth(crate::services::http::http_agent().get(&url))
             .call()
             .map_err(|e| self.map_ureq_error(e))?;
         resp.into_json()
@@ -392,7 +394,7 @@ impl RemoteClient {
             url.push_str(&format!("&val={}", query_encode(v)));
         }
         let resp = self
-            .apply_auth(ureq::get(&url))
+            .apply_auth(crate::services::http::http_agent().get(&url))
             .call()
             .map_err(|e| self.map_ureq_error(e))?;
         resp.into_json()
@@ -402,7 +404,7 @@ impl RemoteClient {
     pub fn deduplicate(&self) -> Result<usize> {
         let url = format!("{}/v1/deduplicate", self.base_url);
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(serde_json::json!({}))
             .map_err(|e| self.map_ureq_error(e))?;
         let val: serde_json::Value = resp
@@ -415,7 +417,7 @@ impl RemoteClient {
         let url = format!("{}/v1/autolink", self.base_url);
         let payload = AutolinkRequest { min_similarity };
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(&payload)
             .map_err(|e| self.map_ureq_error(e))?;
         let val: serde_json::Value = resp
@@ -440,7 +442,7 @@ impl RemoteClient {
             reranker: reranker.map(ToString::to_string),
         };
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(&payload)
             .map_err(|e| self.map_ureq_error(e))?;
         resp.into_json()
@@ -453,7 +455,7 @@ impl RemoteClient {
     ) -> Result<(Vec<ObservedCandidate>, Vec<MemoryRecord>)> {
         let url = format!("{}/v1/observe", self.base_url);
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(req)
             .map_err(|e| self.map_ureq_error(e))?;
         let val: serde_json::Value = resp
@@ -473,7 +475,7 @@ impl RemoteClient {
     }
 
     pub fn links(&self, id: &str) -> Result<Vec<crate::models::MemoryLink>> {
-        self.apply_auth(ureq::get(&format!(
+        self.apply_auth(crate::services::http::http_agent().get(&format!(
             "{}/v1/links?id={}",
             self.base_url,
             query_encode(id)
@@ -488,7 +490,7 @@ impl RemoteClient {
         let url = format!("{}/v1/clear", self.base_url);
         let payload = ClearPayload { soft };
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(&payload)
             .map_err(|e| self.map_ureq_error(e))?;
         let val: serde_json::Value = resp
@@ -513,7 +515,7 @@ impl RemoteClient {
             weight: weight.unwrap_or(1.0),
         };
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(&payload)
             .map_err(|e| self.map_ureq_error(e))?;
         let link: LinkResult = resp
@@ -530,7 +532,7 @@ impl RemoteClient {
             relation: relation.map(String::from),
         };
         let resp = self
-            .apply_auth(ureq::post(&url))
+            .apply_auth(crate::services::http::http_agent().post(&url))
             .send_json(&payload)
             .map_err(|e| self.map_ureq_error(e))?;
         let val: serde_json::Value = resp
@@ -551,7 +553,7 @@ impl RemoteClient {
             hops
         );
         let resp = self
-            .apply_auth(ureq::get(&url))
+            .apply_auth(crate::services::http::http_agent().get(&url))
             .call()
             .map_err(|e| self.map_ureq_error(e))?;
         let related: Vec<RelatedMemory> = resp
@@ -574,7 +576,7 @@ impl RemoteClient {
             url.push_str(&params.join("&"));
         }
         let resp = self
-            .apply_auth(ureq::get(&url))
+            .apply_auth(crate::services::http::http_agent().get(&url))
             .call()
             .map_err(|e| self.map_ureq_error(e))?;
         let graph: GraphSnapshot = resp

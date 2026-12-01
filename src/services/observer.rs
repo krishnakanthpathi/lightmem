@@ -827,7 +827,9 @@ impl ObserverService {
         });
 
         let send_chat = |body: serde_json::Value| {
-            let mut req = ureq::post(&chat_url).timeout(Duration::from_secs(12));
+            let mut req = crate::services::http::http_agent()
+                .post(&chat_url)
+                .timeout(Duration::from_secs(12));
             if let Some(ref key) = config.effective_ollama_api_key() {
                 req = req.set(
                     "Authorization",
@@ -869,7 +871,9 @@ impl ObserverService {
                 let gen_url = format!("{}/api/generate", config.effective_ollama_url());
                 let gen_prompt = format!("{}\n\nText:\n{}", system_prompt, text);
                 let send_gen = |with_think: bool| {
-                    let mut fallback_req = ureq::post(&gen_url).timeout(Duration::from_secs(12));
+                    let mut fallback_req = crate::services::http::http_agent()
+                        .post(&gen_url)
+                        .timeout(Duration::from_secs(12));
                     if let Some(ref key) = config.effective_ollama_api_key() {
                         fallback_req = fallback_req.set(
                             "Authorization",
@@ -1178,7 +1182,9 @@ impl ObserverService {
         });
 
         let send_chat = |body: serde_json::Value| {
-            let mut req = ureq::post(&chat_url).timeout(Duration::from_secs(30));
+            let mut req = crate::services::http::http_agent()
+                .post(&chat_url)
+                .timeout(Duration::from_secs(30));
             if let Some(ref key) = config.effective_ollama_api_key() {
                 req = req.set(
                     "Authorization",
@@ -1240,7 +1246,9 @@ impl ObserverService {
             })
         };
 
-        let mut fallback_req = ureq::post(&gen_url).timeout(Duration::from_secs(30));
+        let mut fallback_req = crate::services::http::http_agent()
+            .post(&gen_url)
+            .timeout(Duration::from_secs(30));
         if let Some(ref key) = config.effective_ollama_api_key() {
             fallback_req = fallback_req.set(
                 "Authorization",
@@ -1396,7 +1404,9 @@ impl ObserverService {
         });
 
         let send_chat = |body: serde_json::Value| {
-            let mut req = ureq::post(&chat_url).timeout(Duration::from_secs(12));
+            let mut req = crate::services::http::http_agent()
+                .post(&chat_url)
+                .timeout(Duration::from_secs(12));
             if let Some(ref key) = config.effective_ollama_api_key() {
                 req = req.set(
                     "Authorization",

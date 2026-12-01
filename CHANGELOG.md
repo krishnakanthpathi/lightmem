@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.1
+
+### Fixes
+- **Dual-Stack IPv4 Fallback & Proxy Support (`ureq` HTTP Client)**: Added a shared Happy Eyeballs resolver (`src/services/http.rs`) with env-proxy detection (`HTTPS_PROXY`/`ALL_PROXY`) across all LLM, embedding, and remote HTTP requests so dual-stack cloud endpoints (such as `api.groq.com`) fail over immediately to IPv4 when IPv6 routing is unavailable or blackholed (notably on Linux/ARMv7 boards).
+- **Clear Cloud Connection & TLS Error Cards**: Surfaced the underlying transport/DNS error in `Detail:` instead of masking it behind a generic `"connection refused or timed out"` message, separated TLS/certificate/system-clock errors into a dedicated card, and replaced local-only `ollama serve` hints with connectivity diagnostics on HTTPS cloud endpoints.
+- **Keep & Edit Custom Model Names in `lmem config --edit`**: Choosing Ollama or a cloud provider (`Groq`, `OpenAI`, `Gemini`, `DeepSeek`, `OpenRouter`, `Mistral`) inside `lmem config --edit` now prompts for the model name with the active model prefilled instead of overwriting custom models (such as `groq:openai/gpt-oss-120b`) with provider defaults.
+
 ## 0.13.0
 
 ### Highlights

@@ -847,6 +847,51 @@ pub fn edit_configuration(previous: &LightMemConfig) -> Result<Option<LightMemCo
                 );
                 eprintln!();
 
+                let prompt_provider_choice = |cfg: &mut LightMemConfig,
+                                              preset: &str,
+                                              default_model: &str,
+                                              label: &str|
+                 -> Result<()> {
+                    let current_model = if cfg.active_provider().0 == preset {
+                        cfg.reranker
+                            .split_once(':')
+                            .filter(|(p, _)| p.eq_ignore_ascii_case(preset))
+                            .map(|(_, m)| m.trim())
+                            .filter(|m| !m.is_empty())
+                            .unwrap_or(default_model)
+                            .to_string()
+                    } else {
+                        default_model.to_string()
+                    };
+                    let prompt_label = if preset == "ollama" {
+                        "Ollama model name"
+                    } else {
+                        "Model name"
+                    };
+                    let chosen = value(prompt_label, &current_model)?;
+                    let clean = chosen
+                        .split_once(':')
+                        .filter(|(p, _)| p.eq_ignore_ascii_case(preset))
+                        .map(|(_, m)| m)
+                        .unwrap_or(&chosen)
+                        .trim();
+                    let spec = if clean.is_empty() {
+                        format!("{preset}:{current_model}")
+                    } else {
+                        format!("{preset}:{clean}")
+                    };
+                    set_answer_provider(cfg, &spec);
+                    if preset == "ollama" {
+                        cfg.ollama_url = LightMemConfig::normalize_ollama_url(&value(
+                            "Ollama service URL",
+                            &cfg.ollama_url,
+                        )?);
+                    } else {
+                        prompt_key_if_missing(cfg, label)?;
+                    }
+                    Ok(())
+                };
+
                 let ans = value("Answer engine (select 1-10)", "1")?;
                 let trimmed = ans.trim();
                 match trimmed {
@@ -856,37 +901,46 @@ pub fn edit_configuration(previous: &LightMemConfig) -> Result<Option<LightMemCo
                         break;
                     }
                     "2" => {
-                        set_answer_provider(&mut cfg, "ollama");
+                        prompt_provider_choice(&mut cfg, "ollama", "qwen2.5:3b", "Ollama")?;
                         break;
                     }
                     "3" => {
-                        set_answer_provider(&mut cfg, "groq:llama-3.3-70b-versatile");
-                        prompt_key_if_missing(&mut cfg, "Groq")?;
+                        prompt_provider_choice(
+                            &mut cfg,
+                            "groq",
+                            "llama-3.3-70b-versatile",
+                            "Groq",
+                        )?;
                         break;
                     }
                     "4" => {
-                        set_answer_provider(&mut cfg, "openai:gpt-4o-mini");
-                        prompt_key_if_missing(&mut cfg, "OpenAI")?;
+                        prompt_provider_choice(&mut cfg, "openai", "gpt-4o-mini", "OpenAI")?;
                         break;
                     }
                     "5" => {
-                        set_answer_provider(&mut cfg, "gemini:gemini-1.5-flash");
-                        prompt_key_if_missing(&mut cfg, "Gemini")?;
+                        prompt_provider_choice(&mut cfg, "gemini", "gemini-1.5-flash", "Gemini")?;
                         break;
                     }
                     "6" => {
-                        set_answer_provider(&mut cfg, "deepseek:deepseek-chat");
-                        prompt_key_if_missing(&mut cfg, "DeepSeek")?;
+                        prompt_provider_choice(&mut cfg, "deepseek", "deepseek-chat", "DeepSeek")?;
                         break;
                     }
                     "7" => {
-                        set_answer_provider(&mut cfg, "openrouter:anthropic/claude-3.5-sonnet");
-                        prompt_key_if_missing(&mut cfg, "OpenRouter")?;
+                        prompt_provider_choice(
+                            &mut cfg,
+                            "openrouter",
+                            "anthropic/claude-3.5-sonnet",
+                            "OpenRouter",
+                        )?;
                         break;
                     }
                     "8" => {
-                        set_answer_provider(&mut cfg, "mistral:mistral-small-latest");
-                        prompt_key_if_missing(&mut cfg, "Mistral")?;
+                        prompt_provider_choice(
+                            &mut cfg,
+                            "mistral",
+                            "mistral-small-latest",
+                            "Mistral",
+                        )?;
                         break;
                     }
                     "9" => {
@@ -927,18 +981,21 @@ pub fn edit_configuration(previous: &LightMemConfig) -> Result<Option<LightMemCo
                             }
                             "openai" | "gemini" | "groq" | "openrouter" | "ollama" | "deepseek"
                             | "mistral" => {
-                                let default_spec = match lower.as_str() {
-                                    "openai" => "openai:gpt-4o-mini",
-                                    "gemini" => "gemini:gemini-1.5-flash",
-                                    "groq" => "groq:llama-3.3-70b-versatile",
-                                    "openrouter" => "openrouter:anthropic/claude-3.5-sonnet",
-                                    "deepseek" => "deepseek:deepseek-chat",
-                                    "mistral" => "mistral:mistral-small-latest",
-                                    _ => "ollama",
+                                let (default_model, label) = match lower.as_str() {
+                                    "openai" => ("gpt-4o-mini", "OpenAI"),
+                                    "gemini" => ("gemini-1.5-flash", "Gemini"),
+                                    "groq" => ("llama-3.3-70b-versatile", "Groq"),
+                                    "openrouter" => ("anthropic/claude-3.5-sonnet", "OpenRouter"),
+                                    "deepseek" => ("deepseek-chat", "DeepSeek"),
+                                    "mistral" => ("mistral-small-latest", "Mistral"),
+                                    _ => ("qwen2.5:3b", "Ollama"),
                                 };
-                                set_answer_provider(&mut cfg, default_spec);
-                                let prov_name = CliView::model_provider_name(&cfg);
-                                prompt_key_if_missing(&mut cfg, prov_name)?;
+                                prompt_provider_choice(
+                                    &mut cfg,
+                                    lower.as_str(),
+                                    default_model,
+                                    label,
+                                )?;
                                 break;
                             }
                             "custom" => {

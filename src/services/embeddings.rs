@@ -241,9 +241,7 @@ impl OllamaEmbeddingProvider {
         let clean_key = api_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case("none"));
-        let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(60))
-            .build();
+        let agent = crate::services::http::http_agent().clone();
         Self {
             url: clean_url,
             model,
@@ -258,6 +256,20 @@ impl OllamaEmbeddingProvider {
             || m.contains("embedding-gemma-2")
             || m.contains("clip")
             || m.contains("multimodal")
+    }
+
+    fn post(&self, url: &str) -> ureq::Request {
+        let mut req = self
+            .agent
+            .post(url)
+            .timeout(std::time::Duration::from_secs(60));
+        if let Some(ref key) = self.api_key {
+            req = req.set(
+                "Authorization",
+                &crate::models::config::format_auth_header(key),
+            );
+        }
+        req
     }
 }
 
@@ -310,13 +322,7 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
             "input": serde_json::Value::Object(input_obj),
         });
 
-        let mut req = self.agent.post(&endpoint);
-        if let Some(ref key) = self.api_key {
-            req = req.set(
-                "Authorization",
-                &crate::models::config::format_auth_header(key),
-            );
-        }
+        let req = self.post(&endpoint);
 
         match req.send_json(&body) {
             Ok(resp) => {
@@ -383,13 +389,7 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
             "input": input_array,
         });
 
-        let mut req = self.agent.post(&endpoint);
-        if let Some(ref key) = self.api_key {
-            req = req.set(
-                "Authorization",
-                &crate::models::config::format_auth_header(key),
-            );
-        }
+        let req = self.post(&endpoint);
 
         match req.send_json(&body) {
             Ok(resp) => {
@@ -430,13 +430,7 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
             "model": &self.model,
             "input": texts,
         });
-        let mut req = self.agent.post(&endpoint);
-        if let Some(ref key) = self.api_key {
-            req = req.set(
-                "Authorization",
-                &crate::models::config::format_auth_header(key),
-            );
-        }
+        let req = self.post(&endpoint);
         if let Ok(resp) = req.send_json(&body) {
             if let Ok(parsed) = resp.into_json::<OllamaEmbedResponse>() {
                 if let Some(embs) = parsed.embeddings {
@@ -458,13 +452,7 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
             prompt: text,
         };
 
-        let mut req = self.agent.post(&endpoint);
-        if let Some(ref key) = self.api_key {
-            req = req.set(
-                "Authorization",
-                &crate::models::config::format_auth_header(key),
-            );
-        }
+        let req = self.post(&endpoint);
         let resp_result = req.send_json(&body);
 
         match resp_result {
@@ -506,13 +494,7 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
                     input: &'a str,
                 }
 
-                let mut alt_req = self.agent.post(&alt_endpoint);
-                if let Some(ref key) = self.api_key {
-                    alt_req = alt_req.set(
-                        "Authorization",
-                        &crate::models::config::format_auth_header(key),
-                    );
-                }
+                let alt_req = self.post(&alt_endpoint);
                 let alt_resp_result = alt_req.send_json(&AltRequest {
                     model: &self.model,
                     input: text,

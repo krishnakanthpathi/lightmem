@@ -3391,12 +3391,28 @@ impl CliView {
         let is_404 = lower.contains("404") || lower.contains("not found");
         let is_429 =
             lower.contains("429") || lower.contains("rate limit") || lower.contains("quota");
+        let is_tls = lower.contains("tls")
+            || lower.contains("certificate")
+            || lower.contains("x509")
+            || lower.contains("webpki");
         let is_connection = lower.contains("connection refused")
+            || lower.contains("connection failed")
             || lower.contains("failed to connect")
             || lower.contains("timed out")
             || lower.contains("timeout")
             || lower.contains("dns")
-            || lower.contains("could not resolve");
+            || lower.contains("could not resolve")
+            || lower.contains("network is unreachable")
+            || lower.contains("network unreachable");
+
+        let is_local_endpoint = {
+            let ep_lower = endpoint.to_lowercase();
+            ep_lower.contains("localhost")
+                || ep_lower.contains("127.0.0.1")
+                || ep_lower.contains("[::1]")
+                || ep_lower.contains(":11434")
+        };
+        let short_detail: String = failure_detail.chars().take(220).collect();
 
         let mut details_vec: Vec<(&str, String)> = Vec::new();
 
@@ -3546,6 +3562,28 @@ impl CliView {
                     ("Switch to local model:", "lmem config --preset local"),
                 ],
             )
+        } else if is_tls {
+            if !model.is_empty() {
+                details_vec.push(("Model", model.to_string()));
+            }
+            if !endpoint.is_empty() {
+                details_vec.push(("Endpoint", endpoint.to_string()));
+            }
+            if !short_detail.is_empty() {
+                details_vec.push(("Detail", short_detail));
+            }
+            (
+                "Chat Model TLS / Certificate Error",
+                "Secure TLS connection to the model endpoint failed.".to_string(),
+                &[
+                    (
+                        "Check connectivity:",
+                        "Verify system clock (date), DNS, and CA certificates",
+                    ),
+                    ("Set endpoint URL:", "lmem config --endpoint <url>"),
+                    ("Switch to local model:", "lmem config --preset local"),
+                ],
+            )
         } else if is_connection {
             if !model.is_empty() {
                 details_vec.push(("Model", model.to_string()));
@@ -3553,15 +3591,28 @@ impl CliView {
             if !endpoint.is_empty() {
                 details_vec.push(("Endpoint", endpoint.to_string()));
             }
+            if !short_detail.is_empty() {
+                details_vec.push(("Detail", short_detail));
+            }
             (
                 "Chat Model Endpoint Unreachable",
-                "Could not connect to the model endpoint (connection refused or timed out)."
-                    .to_string(),
-                &[
-                    ("Start Ollama daemon:", "ollama serve"),
-                    ("Set endpoint URL:", "lmem config --endpoint <url>"),
-                    ("Switch to local model:", "lmem config --preset local"),
-                ],
+                "Could not connect to the model endpoint.".to_string(),
+                if is_local_endpoint {
+                    &[
+                        ("Start Ollama daemon:", "ollama serve"),
+                        ("Set endpoint URL:", "lmem config --endpoint <url>"),
+                        ("Switch to local model:", "lmem config --preset local"),
+                    ]
+                } else {
+                    &[
+                        (
+                            "Check connectivity:",
+                            "Verify internet access, DNS, and system clock",
+                        ),
+                        ("Set endpoint URL:", "lmem config --endpoint <url>"),
+                        ("Switch to local model:", "lmem config --preset local"),
+                    ]
+                },
             )
         } else {
             if !model.is_empty() {
@@ -3689,5 +3740,16 @@ mod tests {
         let bar = CliView::confidence_bar(0.08);
         assert_eq!(bar.matches('▰').count(), 1);
         assert_eq!(bar.matches('▱').count(), 9);
+    }
+
+    #[test]
+    fn test_try_render_cloud_connection_and_tls_errors() {
+        let cloud_conn = "Chat completions request to https://api.groq.com/openai/v1/chat/completions (model 'openai/gpt-oss-120b') failed: Dns Failed: resolve dns name 'api.groq.com:443'";
+        assert!(CliView::try_render_model_error(cloud_conn, false));
+        assert!(CliView::try_render_model_error(cloud_conn, true));
+
+        let tls_err = "Chat completions request to https://api.groq.com/openai/v1/chat/completions (model 'openai/gpt-oss-120b') failed: Connection Failed: tls connection init failed: invalid peer certificate";
+        assert!(CliView::try_render_model_error(tls_err, false));
+        assert!(CliView::try_render_model_error(tls_err, true));
     }
 }
