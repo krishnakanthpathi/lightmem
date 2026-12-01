@@ -49,7 +49,7 @@ lmem recall "postgres" --tag database --tag production          # Filter search 
 lmem recall "service" --entity port=5432 --session chat-123     # Filter by entity and session ID
 lmem recall "ingress.png" --media image                         # Filter by media kind (image|audio|video|document|code|archive|binary|any)
 lmem recall "diagram" -m image -l 1 --path                      # Print file path of top match
-lmem recall "service gateway" --multi-hop                       # Expand recall hits with 1-hop graph neighbors
+lmem recall "service gateway" -l 20 --multi-hop                 # Expand hits with 1-hop graph neighbors (use -l 20 for full groups)
 
 # 4. List, Sort & Paginate Memories
 lmem list                                                       # List active memories chronologically
@@ -60,7 +60,7 @@ lmem list --status all                                          # View active, e
 
 # 5. In-Place Update
 lmem update <MEMORY_ID> --content "New text"                    # Update content and auto-re-embed
-lmem update <MEMORY_ID> --title "Updated Title" --add-tag db --remove-tag tmp --clear-ttl
+lmem update <MEMORY_ID> --title "Updated Title" -t fact --add-tag db --remove-tag tmp --clear-ttl
 lmem update <MEMORY_ID> --ttl 7d --provenance validated -f ./notes.txt --refresh-entities
 
 # 6. Knowledge Graph & Multi-Hop Traversal
@@ -79,7 +79,8 @@ lmem entities port --memories                                   # Show memories 
 
 # 8. Neural Extractive QA & Grounded Answers
 lmem answer "what port does postgresql use" --tag database      # Filtered pinpoint extraction
-lmem answer "what is my pincode" --entity pincode --json
+lmem answer "list all postgres nodes" -l 20                     # Expand pool + 1-hop links for multi-record lists
+lmem answer "what is my pincode" --entity pincode --precision --json
 
 # 9. Conflict & Duplicate Resolution
 lmem deduplicate                                                # Exact hash-based deterministic deduplication
@@ -87,14 +88,17 @@ lmem conflicts                                                  # Interactive se
 lmem conflicts --yes                                            # Auto-merge detected conflicts via model
 lmem conflicts --min-similarity 0.80 --json
 
-# 10. Lifecycle, Archival & Restore
+# 10. Lifecycle, Delete, Backup & Restore
 lmem inspect <MEMORY_ID> --json                                 # Deep inspection (aliases: get, show)
-lmem forget <ID1> <ID2>                                         # Soft-retire one or more memories by ID/prefix/unique title
-lmem forget <MEMORY_ID> --hard                                  # Permanently purge row + vector + FTS
-lmem forget --all --yes                                         # Expire all memories (requires --yes, even with --json)
-lmem restore <MEMORY_ID_OR_EXACT_TITLE>                         # Restore archived memory and clear TTL
-lmem clear --yes                                                # Wipe entire database (requires --yes, even with --json)
-lmem clear --soft --yes                                         # Soft-retire entire database
+lmem delete <ID1> <ID2>                                         # Soft-delete one or more memories (aliases: forget, rm, del)
+lmem delete --tag <TAG> --yes                                   # Soft-delete memories matching tag or --type
+lmem delete <MEMORY_ID> --hard                                  # Permanently purge row + vector + FTS
+lmem delete --all --yes                                         # Soft-delete all memories (requires --yes)
+lmem restore <MEMORY_ID_OR_EXACT_TITLE>                         # Restore deleted memory and clear TTL
+lmem clear --yes                                                # Soft-delete entire database (use --hard for permanent wipe)
+lmem backup                                                     # Save portable ZIP backup to <vault_dir>/backups/
+lmem backup --list                                              # List backups (newest first)
+lmem restore --latest --yes                                     # Restore vault from latest backup (--merge to keep current)
 
 # 11. Conversational Observation & Ingestion
 lmem observe "User prefers dark mode and JetBrains Mono" --yes  # Ingest conversation and extract facts
@@ -122,6 +126,8 @@ lmem history --clear                                            # Clear command 
 
 # 15. Engine Configuration
 lmem setup                                                      # Interactive setup wizard
+lmem model groq:qwen/qwen3.8-27b --api-key <key>                # Switch answer provider/model in one command
+lmem config --preset local                                      # Apply preset (local|ollama|openai|gemini|groq|openrouter|deepseek|mistral|custom|demo)
 lmem config                                                     # View active settings
 lmem config path                                                # Print active config file path
 lmem config get reranker                                        # Read a single config field (validates key)
@@ -148,38 +154,10 @@ lmem local                                                      # Disconnect and
 
 ---
 
-## 2. Memory Categories (`-t` / `--type`)
+## 2. Accuracy & Retrieval Rules
 
-| Category | When to Use | Recommended Confidence | Typical Provenance |
-| :--- | :--- | :--- | :--- |
-| `fact` | Verified system facts, ports, URLs, personal/identity details | `0.90 - 1.00` | `validated` / `explicit_statement` |
-| `decision` | Architectural choices, stack selections, design trade-offs | `0.90 - 1.00` | `explicit_statement` |
-| `instruction` | Standing user rules, coding conventions, mandatory constraints | `0.95 - 1.00` | `explicit_statement` |
-| `preference` | User workflow, UI/UX, editor, or communication preferences | `0.85 - 1.00` | `explicit_statement` |
-| `learning` | Post-debugging insights, workarounds, root causes | `0.85 - 0.95` | `validated` / `corrected` |
-| `goal` | Project milestones, OKRs, long-term targets | `0.85 - 1.00` | `explicit_statement` |
-| `commitment` | Action items, TODOs, deliverables | `0.90 - 1.00` | `explicit_statement` |
-| `artifact` | File paths, schemas, build outputs | `0.90 - 1.00` | `validated` |
-| `event` | Incidents, deployments, migrations | `0.85 - 0.95` | `validated` |
-| `relationship` | Ownership, team mapping, service dependencies | `0.85 - 0.95` | `explicit_statement` |
-| `observation` | Patterns, behavioral signals, recurring observed context | `0.85 - 0.95` | `observed` |
-| `error` | Crash signatures, stack traces, regression postmortems | `0.90 - 1.00` | `validated` / `corrected` |
-| `context` | Current workspace state, active branch, session notes | `0.80 - 0.95` | `validated` |
-| `password` | Credentials, DSNs with embedded auth, secret references | `0.95 - 1.00` | `explicit_statement` |
-
----
-
-## 3. Best Practices & Flag Disambiguation for AI Agents
-
-1. **Write Atomic, Declarative Facts**: Store self-contained, specific statements rather than vague notes.
-2. **Use `lmem update` for Modifying Existing Facts**: Retains original UUID, creation timestamps, and graph relations while re-indexing vectors automatically; supports `--add-tag`, `--remove-tag`, `--ttl`, `--clear-ttl`, `--provenance`, and `-f/--file`.
-3. **Use `--supersede` When Overwriting Conflicting Facts**: Retires outdated conflicting records automatically during `remember`.
-4. **Disambiguate `--model` and API Keys in `lmem config`**:
-   - Vector search model: `--embedding-model` (or `--onnx-model`).
-   - Generative/QA model: `--answer-model` (`--openai-model`, `--chat-model`).
-   - Remote LightMem server key: `--api-key` (`--remote-api-key`). LLM/provider key: `--model-api-key` (`--openai-api-key`, `--ollama-api-key`).
-   - In `lmem remember` / `answer` / `conflicts` / `observe`: `-m` / `--model` refers to the answer/extraction model.
-5. **Use `--session` Standalone or with `--connection`**: `--session <ID>` tags new memories on `remember` and filters reads on `recall`, `list`, `answer`, and `export` even without `--connection`.
-6. **Always Pass `--yes` with `lmem observe`**: Non-interactive `observe` with `--json` defaults to a preview/dry-run unless `--yes` is explicitly combined (`--yes --json`).
-7. **Destructive Operations Mandate `--yes` (Even with `--json`)**: `lmem clear`, `lmem forget --all`, and `lmem config --reset-db` require `--yes` to proceed without interactive confirmation.
-8. **Scope Project vs Global Memories**: Local `./.lightmem.db` takes precedence. Use `-g` (`--global`) for user-level global memories.
+1. **Pair Tags with Graph Links**: For any group of related records, apply a shared `--tags` label and link them (`[[wikilinks]]` or `lmem link`). Hybrid search and `--multi-hop` back each other up if either a tag or a link is missing.
+2. **Never Hardcode Closed Counts**: Do not write fixed totals like `"the three X"` inside summary notes. Keep wording open (`"Core X; see linked and tagged records"`) so `lmem answer` never stops early as new items are added.
+3. **Bypass the Default `-l 10` Limit for Full Lists**: `lmem recall` and `lmem answer` default to 10 results. Pass `-l 20` (with `--multi-hop` on `recall`), or use `lmem list --tag <tag>` / `lmem related <ID> --hops 1` to retrieve every member of a group.
+4. **Use `lmem update` and `--supersede`**: Update existing facts in place with `lmem update`, or pass `--supersede` on `lmem remember` when replacing outdated facts.
+5. **Required Non-Interactive Flags**: Pass `--yes` with `lmem observe`, `lmem clear`, `lmem delete --all` / `--tag` / `--type`, and `lmem config --reset-db` (even with `--json`), and use `-g` when targeting the global vault from a project directory.

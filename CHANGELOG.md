@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0
+
+### Highlights
+- **Safe-by-Default `lmem delete` & `lmem clear`**: Made `lmem delete` (aliases: `forget`, `rm`, `del`) the primary deletion command, added `--tag` / `-t/--type` filter deletion, made `lmem clear` (aliases: `purge`, `reset`) and MCP `clear` soft-delete by default unless `--hard` is passed, and replaced `"retired"` / `"soft-retire"` wording with `"soft-deleted"` / `"soft-delete"` across CLI views, MCP schemas, Python SDK, docs, and `SKILL.md`.
+- **One-Command Backups & Wipe Protection**: Added `lmem backup` (`--list`, `-o/--output`, `restore [FILE] [--latest] [--merge] [--replace] [--yes]`), `lmem restore --backup <FILE>` / `--latest`, and automatic safety ZIP backups to `<vault_dir>/backups/` before permanent wipes (`delete --all --hard`, `clear --hard`, `config --reset-db`, MCP hard wipe) unless `--no-backup` is passed.
+- **Delete, Restore, HTTP & SDK Improvements**: Made soft-delete idempotent on already-deleted records, fixed `lmem restore` to clear future TTL expirations even on active records and prefer unique deleted candidates over active duplicate titles, returned HTTP `409 Conflict` / `400 Bad Request` on ambiguous/invalid `/v1/forget` targets, and added `delete()`, `forget_all()`, `backup()`, `list_backups()`, and `restore_backup()` (with safe soft `clear()` default) to the Python SDK.
+- **Agent Retrieval Guidance (`SKILL.md`)**: Synced skill instructions with strict multi-hop graph traversal, scoped `--tag` / `--category` / `list` synthesis rules, and clean verification behavior.
+
 ## 0.12.2
 
 ### Highlights

@@ -18,6 +18,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BackupEntry {
+    pub path: PathBuf,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub modified_at: DateTime<Utc>,
+}
+
 pub struct LightMem {
     storage: Arc<Storage>,
     embedder: Mutex<Option<Arc<dyn EmbeddingProvider>>>,
@@ -221,13 +229,13 @@ impl LightMem {
         Ok(vector.len())
     }
 
-    /// Restore an archived record without reinstating its previous expiration.
+    /// Restore a soft-deleted record (or clear an active record's future TTL expiration).
     pub fn restore_memory(&self, term: &str) -> Result<MemoryRecord> {
         let mut memory = self
             .storage
             .get_memory_for_restore(term)?
-            .context("Memory not found; list archived records with 'lmem list --status expired'")?;
-        if memory.status == MemoryStatus::Active {
+            .context("Memory not found; list deleted records with 'lmem list --status expired'")?;
+        if memory.status == MemoryStatus::Active && memory.expired_at.is_none() {
             return Ok(memory);
         }
         memory.status = MemoryStatus::Active;
@@ -1461,7 +1469,7 @@ impl LightMem {
         Ok(ok)
     }
 
-    /// Clear (soft-retire or permanently delete) all memories in the database
+    /// Soft-delete or permanently delete all memories in the database
     pub fn clear_all(&self, hard_delete: bool) -> Result<usize> {
         let removed = self.storage.clear_all(hard_delete)?;
         if hard_delete {
@@ -1477,6 +1485,56 @@ impl LightMem {
             }
         }
         Ok(removed)
+    }
+
+    /// Delete (soft by default) memories matching category and/or tags, returning deleted IDs.
+    pub fn delete_by_filters(
+        &self,
+        category: Option<MemoryType>,
+        tags: &[String],
+        hard_delete: bool,
+    ) -> Result<Vec<String>> {
+        anyhow::ensure!(
+            category.is_some() || !tags.is_empty(),
+            "Provide at least one memory ID, --tag, --type, or --all"
+        );
+        let status_filter = if hard_delete {
+            None
+        } else {
+            Some(MemoryStatus::Active)
+        };
+        let mut target_ids = Vec::new();
+        let mut offset = 0usize;
+        let page_size = 500usize;
+        loop {
+            let page = self.list_filtered_full(
+                category,
+                status_filter,
+                None,
+                None,
+                None,
+                tags,
+                None,
+                None,
+                ListSort::Newest,
+                page_size,
+                offset,
+            )?;
+            let batch_len = page.items.len();
+            target_ids.extend(page.items.into_iter().map(|m| m.id));
+            if batch_len < page_size || target_ids.len() >= page.total {
+                break;
+            }
+            offset += batch_len;
+        }
+
+        let mut deleted = Vec::new();
+        for id in target_ids {
+            if self.forget(&id, hard_delete)? {
+                deleted.push(id);
+            }
+        }
+        Ok(deleted)
     }
 
     /// Scan active memories, smart-merge duplicate content (union tags, max confidence, best title, earliest created_at), and delete redundant rows
@@ -1699,6 +1757,121 @@ impl LightMem {
             target_path,
             progress,
         )
+    }
+
+    /// Default directory where automatic and named backups live (`<vault_dir>/backups`).
+    pub fn default_backup_dir(&self) -> PathBuf {
+        self.db_path()
+            .parent()
+            .map(|p| p.join("backups"))
+            .unwrap_or_else(|| PathBuf::from("backups"))
+    }
+
+    fn next_backup_path(&self, dir: &Path) -> PathBuf {
+        let stamp = Utc::now().format("%Y%m%d_%H%M%S_%3f");
+        let base = format!("lightmem_backup_{stamp}.zip");
+        let candidate = dir.join(&base);
+        if !candidate.exists() {
+            return candidate;
+        }
+        for idx in 1..1000u32 {
+            let alt = dir.join(format!("lightmem_backup_{stamp}_{idx}.zip"));
+            if !alt.exists() {
+                return alt;
+            }
+        }
+        candidate
+    }
+
+    /// Create a full portable ZIP backup of the vault, returning its path and manifest.
+    pub fn backup_vault(
+        &self,
+        target_path: Option<&Path>,
+    ) -> Result<(PathBuf, crate::services::BundleManifest)> {
+        let dest = match target_path {
+            Some(p) if p.is_dir() => self.next_backup_path(p),
+            Some(p) => {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                p.to_path_buf()
+            }
+            None => {
+                let dir = self.default_backup_dir();
+                std::fs::create_dir_all(&dir)?;
+                self.next_backup_path(&dir)
+            }
+        };
+        let written = self.export_bundle(Some(&dest))?;
+        let manifest = self.inspect_bundle(&written)?;
+        Ok((written, manifest))
+    }
+
+    /// Create a safety backup in `<vault_dir>/backups/` when the vault contains at least one memory.
+    pub fn auto_backup_before_wipe(&self) -> Result<Option<PathBuf>> {
+        if self.stats()?.total_memories == 0 {
+            return Ok(None);
+        }
+        let (path, _) = self.backup_vault(None)?;
+        Ok(Some(path))
+    }
+
+    /// List existing ZIP backups under `<vault_dir>/backups/`, newest first.
+    pub fn list_backups(&self) -> Result<Vec<BackupEntry>> {
+        let dir = self.default_backup_dir();
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let is_zip = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false);
+            if !is_zip || !path.is_file() {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            let modified_at = meta
+                .modified()
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(|_| Utc::now());
+            let filename = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            entries.push(BackupEntry {
+                path,
+                filename,
+                size_bytes: meta.len(),
+                modified_at,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.modified_at
+                .cmp(&a.modified_at)
+                .then_with(|| b.filename.cmp(&a.filename))
+        });
+        Ok(entries)
+    }
+
+    /// Return the path of the most recent backup under `<vault_dir>/backups/`.
+    pub fn resolve_latest_backup(&self) -> Result<PathBuf> {
+        self.list_backups()?
+            .into_iter()
+            .next()
+            .map(|b| b.path)
+            .with_context(|| {
+                format!(
+                    "No backups found in '{}'. Run 'lmem backup' first.",
+                    self.default_backup_dir().display()
+                )
+            })
     }
 
     /// Read and inspect a transfer bundle's manifest without unpacking

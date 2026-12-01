@@ -615,3 +615,33 @@ fn named_connections_are_rejected_in_remote_mode_and_daemon_scope_is_forwarded()
     assert_eq!(result.1["db_path"], expected["db_path"]);
     assert_eq!(result.1["context"]["session_id"], "review-session");
 }
+
+#[test]
+fn ambiguous_http_forget_returns_conflict_409_not_500() {
+    let f = fixture();
+    let _a = f
+        .client
+        .remember(&RememberRequest {
+            title: Some("Duplicate HTTP Note".into()),
+            content: Some("First distinct HTTP note on port 8180".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let _b = f
+        .client
+        .remember(&RememberRequest {
+            title: Some("Duplicate HTTP Note".into()),
+            content: Some("Second distinct HTTP note on port 8181".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (status, payload) = post(
+        &f.client.base_url,
+        "/v1/forget",
+        json!({ "id": "Duplicate HTTP Note", "hard": false }),
+    );
+    assert_eq!(
+        status, 409,
+        "expected 409 Conflict, got {status}: {payload}"
+    );
+}

@@ -154,11 +154,14 @@ lmem deduplicate                                   # Exact hash deduplication
 lmem conflicts                                     # Semantic conflict review
 lmem conflicts --yes                               # Auto-merge detected duplicates
 
-# 9. Lifecycle, archival & restore
-lmem forget <ID1> <ID2>                            # Soft-retire one or more records
-lmem forget <MEMORY_ID> --hard                     # Permanent purge (DB + vector + FTS)
-lmem restore <MEMORY_ID>                           # Restore expired memory
-lmem clear --yes                                   # Wipe entire database (requires --yes)
+# 9. Lifecycle, soft-delete, backup & restore
+lmem delete <ID1> <ID2>                            # Soft-delete one or more records (aliases: forget, rm, del)
+lmem delete --tag <TAG> --yes                      # Soft-delete matching records
+lmem delete <MEMORY_ID> --hard                     # Permanent purge (DB + vector + FTS)
+lmem restore <MEMORY_ID>                           # Restore soft-deleted memory
+lmem clear --yes                                   # Soft-delete all records (use --hard for permanent wipe)
+lmem backup                                        # Save portable backup to <vault_dir>/backups/
+lmem restore --latest --yes                        # Restore most recent backup
 ```
 
 ---
@@ -377,9 +380,9 @@ lmem connect cursor --mcp   # Configure Cursor only
 | `autolink` | Automatically discover and link related memories via mentions, shared tags, and similarity. |
 | `conflicts` | Detect and review contradictory or duplicate memories. |
 | `observe` | Extract atomic candidate memories from text or transcripts, optionally saving directly. |
-| `forget` | Deactivate or archive one or more memories safely (soft or hard). |
-| `restore` | Recover an archived or expired memory by ID, prefix, or title. |
-| `clear` | Soft-retire or permanently wipe all memories in the active vault (`yes: true`). |
+| `forget` | Soft-delete or permanently delete one or more memories safely. |
+| `restore` | Recover a soft-deleted memory by ID, prefix, or title. |
+| `clear` | Soft-delete all memories by default, or permanently wipe (`soft: false` / `hard: true`, `yes: true`). |
 | `export` | Export vault memories (optionally filtered) to lossless JSON backup or OKF Markdown. |
 | `import` | Import memories from JSON, JSONL, Markdown/OKF file or directory. |
 | `bundle_export` | Export database and media attachments into a compressed `.zip` transfer bundle. |

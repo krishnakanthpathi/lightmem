@@ -415,10 +415,13 @@ pub fn handle_dedup(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn handle_forget(
+pub fn handle_delete(
     ids: Vec<String>,
     all: bool,
+    tag: Vec<String>,
+    category: Option<MemoryType>,
     hard: bool,
+    no_backup: bool,
     yes: bool,
     json: bool,
     effective_db: Option<&Path>,
@@ -426,11 +429,16 @@ pub fn handle_forget(
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
+    let filter_tags = parse_tag_list(&tag);
     if all {
         let db_path = lm.db_path().to_path_buf();
         if !yes {
             if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-                let action = if hard { "permanently delete" } else { "expire" };
+                let action = if hard {
+                    "permanently delete"
+                } else {
+                    "soft-delete"
+                };
                 eprint!(
                     "Are you sure you want to {} all memories in vault '{}'? [y/N]: ",
                     action,
@@ -445,16 +453,79 @@ pub fn handle_forget(
                 }
             } else {
                 anyhow::bail!(
-                    "Refusing to forget all memories without confirmation. Pass --yes (or -y) to proceed non-interactively."
+                    "Refusing to delete all memories without confirmation. Pass --yes (or -y) to proceed non-interactively."
                 );
             }
         }
+        let backup_path = if hard && !no_backup {
+            lm.auto_backup_before_wipe()?
+        } else {
+            None
+        };
         let removed = lm.clear_all(hard)?;
         drop(lm);
         if hard {
             remove_db_files(&db_path);
         }
-        CliView::render_clear(removed, hard, &db_path, json)?;
+        CliView::render_clear_with_backup(removed, hard, &db_path, backup_path.as_deref(), json)?;
+    } else if category.is_some() || !filter_tags.is_empty() {
+        anyhow::ensure!(
+            ids.is_empty(),
+            "Do not combine positional IDs with --tag or --type filters"
+        );
+        if !yes {
+            if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                let action = if hard {
+                    "permanently delete"
+                } else {
+                    "soft-delete"
+                };
+                eprint!(
+                    "Are you sure you want to {} all matching memories in vault '{}'? [y/N]: ",
+                    action,
+                    lm.db_path().display()
+                );
+                std::io::stderr().flush()?;
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input)?;
+                if !matches!(input.trim().to_lowercase().as_str(), "y" | "yes") {
+                    eprintln!("Operation cancelled.");
+                    return Ok(());
+                }
+            } else {
+                anyhow::bail!(
+                    "Refusing to delete matching memories without confirmation. Pass --yes (or -y) to proceed non-interactively."
+                );
+            }
+        }
+        let deleted_ids = lm.delete_by_filters(category, &filter_tags, hard)?;
+        if json {
+            let results: Vec<_> = deleted_ids
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id,
+                        "success": true,
+                        "hard_deleted": hard,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "deleted": deleted_ids.len(),
+                    "hard_deleted": hard,
+                    "ids": deleted_ids,
+                    "results": results,
+                }))?
+            );
+        } else if deleted_ids.is_empty() {
+            println!("No matching memories found.");
+        } else {
+            for id in &deleted_ids {
+                CliView::render_forget(id, true, hard, false)?;
+            }
+        }
     } else if ids.len() == 1 {
         let target_id = &ids[0];
         let ok = lm.forget(target_id, hard)?;
@@ -489,19 +560,90 @@ pub fn handle_forget(
             return Err(AlreadyHandledError::new("One or more memories were not found").into());
         }
     } else {
-        anyhow::bail!("Provide a memory <ID> or pass '--all' to forget all memories.");
+        anyhow::bail!("Provide memory ID(s), --tag, --type, or pass '--all' to delete memories.");
     }
     Ok(())
 }
 
+fn restore_from_backup_file(
+    lm: &lightmem::LightMem,
+    backup_file: &Path,
+    replace: bool,
+    merge: bool,
+    yes: bool,
+    json: bool,
+) -> Result<()> {
+    let mut effective_replace = replace;
+    if !replace && !merge {
+        let stats = lm.stats()?;
+        if stats.total_memories > 0 {
+            if yes {
+                effective_replace = true;
+            } else if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                eprint!(
+                    "Vault '{}' already contains {} memories. Replace entire vault with backup '{}'? (Pass --merge to merge instead) [y/N]: ",
+                    lm.db_path().display(),
+                    stats.total_memories,
+                    backup_file.display()
+                );
+                std::io::stderr().flush()?;
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input)?;
+                if !matches!(input.trim().to_lowercase().as_str(), "y" | "yes") {
+                    eprintln!("Operation cancelled.");
+                    return Ok(());
+                }
+                effective_replace = true;
+            } else {
+                anyhow::bail!(
+                    "Vault '{}' already contains {} memories. Pass --merge, --replace, or --yes to proceed non-interactively.",
+                    lm.db_path().display(),
+                    stats.total_memories
+                );
+            }
+        }
+    }
+    let res = lm.import_bundle(backup_file, effective_replace, merge)?;
+    CliView::render_bundle_import(&res, json)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn handle_restore(
-    term: String,
+    term: Option<String>,
+    backup: Option<PathBuf>,
+    latest: bool,
+    merge: bool,
+    replace: bool,
+    yes: bool,
     json: bool,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
+    if latest {
+        let file = lm.resolve_latest_backup()?;
+        return restore_from_backup_file(&lm, &file, replace, merge, yes, json);
+    }
+    if let Some(file) = backup {
+        return restore_from_backup_file(&lm, &file, replace, merge, yes, json);
+    }
+    let term =
+        term.context("Provide a soft-deleted memory ID/title, or pass --backup <FILE> / --latest")?;
+    let path_candidate = Path::new(&term);
+    if path_candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("lmbundle"))
+        .unwrap_or(false)
+        && path_candidate.is_file()
+    {
+        return restore_from_backup_file(&lm, path_candidate, replace, merge, yes, json);
+    }
+    anyhow::ensure!(
+        !merge && !replace,
+        "--merge and --replace apply only when restoring a backup (--backup <FILE> or --latest)"
+    );
     let memory = lm.restore_memory(&term)?;
     if !json {
         println!("Restored memory in {}", lm.db_path().display());
@@ -510,15 +652,18 @@ pub fn handle_restore(
     CliView::render_inspect(&memory, &links, lm.db_path(), json)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_clear(
-    soft: bool,
+    hard_flag: bool,
+    soft_flag: bool,
+    no_backup: bool,
     yes: bool,
     json: bool,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
-    let hard = !soft;
+    let hard = hard_flag && !soft_flag;
     let lm = open_controller(effective_db, global, connection)?;
     let db_path = lm.db_path().to_path_buf();
     if !yes {
@@ -526,7 +671,7 @@ pub fn handle_clear(
             let action = if hard {
                 "permanently delete database"
             } else {
-                "soft-retire all memories in"
+                "soft-delete all memories in"
             };
             eprint!(
                 "Are you sure you want to {} vault '{}'? [y/N]: ",
@@ -546,12 +691,58 @@ pub fn handle_clear(
             );
         }
     }
+    let backup_path = if hard && !no_backup {
+        lm.auto_backup_before_wipe()?
+    } else {
+        None
+    };
     let removed = lm.clear_all(hard)?;
     drop(lm);
     if hard {
         remove_db_files(&db_path);
     }
-    CliView::render_clear(removed, hard, &db_path, json)
+    CliView::render_clear_with_backup(removed, hard, &db_path, backup_path.as_deref(), json)
+}
+
+pub fn handle_backup(
+    output: Option<PathBuf>,
+    list: bool,
+    action: Option<crate::BackupCommand>,
+    json: bool,
+    effective_db: Option<&Path>,
+    global: bool,
+    connection: Option<&ResolvedConnection>,
+) -> Result<()> {
+    let lm = open_controller(effective_db, global, connection)?;
+    match action {
+        Some(crate::BackupCommand::List) => {
+            let entries = lm.list_backups()?;
+            CliView::render_backups_list(&entries, &lm.default_backup_dir(), json)
+        }
+        Some(crate::BackupCommand::Restore {
+            file,
+            latest,
+            merge,
+            replace,
+            yes,
+        }) => {
+            let target = if latest {
+                lm.resolve_latest_backup()?
+            } else {
+                file.context("Provide a backup .zip path or pass --latest")?
+            };
+            restore_from_backup_file(&lm, &target, replace, merge, yes, json)
+        }
+        None => {
+            if list {
+                let entries = lm.list_backups()?;
+                CliView::render_backups_list(&entries, &lm.default_backup_dir(), json)
+            } else {
+                let (backup_path, manifest) = lm.backup_vault(output.as_deref())?;
+                CliView::render_bundle_export(&backup_path, &manifest, json)
+            }
+        }
+    }
 }
 
 pub fn handle_stats(

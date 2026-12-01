@@ -444,26 +444,109 @@ class LightMem:
         data = self._call("restore", [term])
         return MemoryInspection.from_dict(data)
 
-    def forget(self, memory_id: str | List[str], hard: bool = False) -> bool | List[Dict[str, Any]]:
-        if isinstance(memory_id, (list, tuple)):
-            args = list(str(m) for m in memory_id)
-            if hard:
-                args.append("--hard")
-            data = self._call("forget", args)
-            return data if isinstance(data, list) else []
-        args = [memory_id]
+    def delete(
+        self,
+        memory_id: Optional[str | List[str]] = None,
+        *,
+        tags: Optional[List[str]] = None,
+        category: Optional[str] = None,
+        hard: bool = False,
+        yes: bool = False,
+        no_backup: bool = False,
+    ) -> Any:
+        args: List[str] = []
+        if tags:
+            for t in tags:
+                args.extend(["--tag", t])
+        if category:
+            args.extend(["--type", category])
+        if memory_id is not None:
+            if isinstance(memory_id, (list, tuple)):
+                args.extend(str(m) for m in memory_id)
+            else:
+                args.append(str(memory_id))
         if hard:
             args.append("--hard")
-        data = self._call("forget", args)
-        return bool(data.get("success", False))
+        if no_backup:
+            args.append("--no-backup")
+        if yes:
+            args.append("--yes")
+        data = self._call("delete", args)
+        if tags or category:
+            return data
+        if isinstance(memory_id, (list, tuple)):
+            return data if isinstance(data, list) else []
+        if isinstance(data, dict):
+            return bool(data.get("success", False))
+        return data
 
-    def clear(self, soft: bool = False, yes: bool = True) -> Dict[str, Any]:
+    def forget(self, memory_id: str | List[str], hard: bool = False) -> bool | List[Dict[str, Any]]:
+        return self.delete(memory_id, hard=hard)
+
+    def forget_all(
+        self,
+        hard: bool = False,
+        yes: bool = True,
+        no_backup: bool = False,
+    ) -> Dict[str, Any]:
+        args: List[str] = ["--all"]
+        if hard:
+            args.append("--hard")
+        if no_backup:
+            args.append("--no-backup")
+        if yes:
+            args.append("--yes")
+        return self._call("delete", args)
+
+    def clear(
+        self,
+        soft: bool = True,
+        yes: bool = True,
+        hard: bool = False,
+        no_backup: bool = False,
+    ) -> Dict[str, Any]:
+        effective_hard = hard or not soft
         args: List[str] = []
-        if soft:
+        if effective_hard:
+            args.append("--hard")
+            if no_backup:
+                args.append("--no-backup")
+        else:
             args.append("--soft")
         if yes:
             args.append("--yes")
         return self._call("clear", args)
+
+    def backup(self, output: Optional[str | Path] = None) -> Dict[str, Any]:
+        args: List[str] = []
+        if output is not None:
+            args.extend(["-o", str(output)])
+        return self._call("backup", args)
+
+    def list_backups(self) -> Dict[str, Any]:
+        return self._call("backup", ["--list"])
+
+    def restore_backup(
+        self,
+        file: Optional[str | Path] = None,
+        *,
+        latest: bool = False,
+        replace: bool = False,
+        merge: bool = False,
+        yes: bool = True,
+    ) -> Dict[str, Any]:
+        args: List[str] = []
+        if latest:
+            args.append("--latest")
+        elif file is not None:
+            args.extend(["--backup", str(file)])
+        if replace:
+            args.append("--replace")
+        if merge:
+            args.append("--merge")
+        if yes:
+            args.append("--yes")
+        return self._call("restore", args)
 
     def links(self, memory_id: str) -> List[Dict[str, Any]]:
         data = self._call("links", [memory_id])

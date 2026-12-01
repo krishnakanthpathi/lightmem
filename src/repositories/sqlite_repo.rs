@@ -1215,7 +1215,7 @@ impl Storage {
         Ok(result)
     }
 
-    /// Recovery must include archived titles and reject ambiguous matches.
+    /// Recovery must include archived/deleted titles and reject ambiguous matches.
     pub fn get_memory_for_restore(&self, term: &str) -> Result<Option<MemoryRecord>> {
         let id = {
             let conn = self.lock_conn()?;
@@ -1226,14 +1226,33 @@ impl Storage {
             if let Some(id) = resolve_id(&conn, clean)? {
                 Some(id)
             } else {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM memories WHERE LOWER(title)=LOWER(?1) ORDER BY id LIMIT 2",
+                // Prefer soft-deleted (`expired`) candidates so an existing active duplicate
+                // does not block restoring a uniquely identifiable deleted record.
+                let mut expired_stmt = conn.prepare(
+                    "SELECT id FROM memories WHERE LOWER(title)=LOWER(?1) AND status='expired' ORDER BY id LIMIT 2",
                 )?;
-                let ids = stmt
+                let expired_ids = expired_stmt
                     .query_map([clean], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                anyhow::ensure!(ids.len() <= 1, "Multiple memories have this title. Restore using an exact memory ID from 'lmem list --status expired'.");
-                ids.into_iter().next()
+                anyhow::ensure!(
+                    expired_ids.len() <= 1,
+                    "Multiple memories have this title. Restore using an exact memory ID from 'lmem list --status expired'."
+                );
+                if let Some(expired_id) = expired_ids.into_iter().next() {
+                    Some(expired_id)
+                } else {
+                    let mut active_stmt = conn.prepare(
+                        "SELECT id FROM memories WHERE LOWER(title)=LOWER(?1) AND status='active' ORDER BY id LIMIT 2",
+                    )?;
+                    let active_ids = active_stmt
+                        .query_map([clean], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    anyhow::ensure!(
+                        active_ids.len() <= 1,
+                        "Multiple memories have this title. Restore using an exact memory ID from 'lmem list --status expired'."
+                    );
+                    active_ids.into_iter().next()
+                }
             }
         };
         id.map(|id| self.get_memory(&id))
@@ -2548,16 +2567,38 @@ impl Storage {
     pub fn forget_memory(&self, term: &str, hard_delete: bool) -> Result<bool> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some(id) = resolve_id_or_unique_title(&tx, term, hard_delete)? else {
+        let id = if hard_delete {
+            resolve_id_or_unique_title(&tx, term, true)?
+        } else if let Some(active_id) = resolve_id_or_unique_title(&tx, term, false)? {
+            Some(active_id)
+        } else {
+            // Soft-delete is idempotent on already-deleted records referenced by ID or unique title.
+            resolve_id_or_unique_title(&tx, term, true)?
+        };
+        let Some(id) = id else {
             return Ok(false);
         };
-        let rows = if hard_delete {
-            tx.execute("DELETE FROM memories WHERE id=?1", [id])?
+        let handled = if hard_delete {
+            tx.execute("DELETE FROM memories WHERE id=?1", [&id])? > 0
         } else {
-            tx.execute("UPDATE memories SET status='expired', expired_at=?1, updated_at=?1 WHERE id=?2 AND status='active'", params![Utc::now().to_rfc3339(), id])?
+            let status: Option<String> = tx
+                .query_row("SELECT status FROM memories WHERE id=?1", [&id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            match status.as_deref() {
+                Some("active") => {
+                    tx.execute(
+                        "UPDATE memories SET status='expired', expired_at=?1, updated_at=?1 WHERE id=?2 AND status='active'",
+                        params![Utc::now().to_rfc3339(), &id],
+                    )? > 0
+                }
+                Some(_) => true,
+                None => false,
+            }
         };
         tx.commit()?;
-        Ok(rows > 0)
+        Ok(handled)
     }
 
     pub fn clear_all(&self, hard_delete: bool) -> Result<usize> {

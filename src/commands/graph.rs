@@ -82,7 +82,7 @@ pub fn handle_conflicts(
                 retired_ids.insert(c.older_memory.id.clone());
                 merged_count += 1;
                 println!(
-                    "  ✓ Merged into {} (retired older {}): {}\n",
+                    "  ✓ Merged into {} (soft-deleted older {}): {}\n",
                     merged.id.chars().take(8).collect::<String>(),
                     c.older_memory.id.chars().take(8).collect::<String>(),
                     merged.content

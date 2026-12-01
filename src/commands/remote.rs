@@ -363,19 +363,23 @@ pub fn handle_remote_command(
             Ok(true)
         }
 
-        Commands::Forget {
+        Commands::Delete {
             ids,
             all,
+            tag,
+            category,
             hard,
+            no_backup: _,
             yes,
         } => {
+            let filter_tags = parse_tag_list(tag);
             if *all {
                 if !*yes {
                     if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
                         let action = if *hard {
                             "permanently delete"
                         } else {
-                            "expire"
+                            "soft-delete"
                         };
                         eprint!(
                             "Are you sure you want to {} all memories on remote server '{}'? [y/N]: ",
@@ -389,11 +393,91 @@ pub fn handle_remote_command(
                             return Ok(true);
                         }
                     } else {
-                        anyhow::bail!("Refusing to forget all remote memories without confirmation. Pass --yes (or -y) to proceed non-interactively.");
+                        anyhow::bail!("Refusing to delete all remote memories without confirmation. Pass --yes (or -y) to proceed non-interactively.");
                     }
                 }
                 let deleted = client.forget_all(*hard)?;
                 CliView::render_clear(deleted, *hard, Path::new(&client.base_url), json)?;
+            } else if category.is_some() || !filter_tags.is_empty() {
+                anyhow::ensure!(
+                    ids.is_empty(),
+                    "Do not combine positional IDs with --tag or --type filters"
+                );
+                if !*yes {
+                    if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                        let action = if *hard {
+                            "permanently delete"
+                        } else {
+                            "soft-delete"
+                        };
+                        eprint!(
+                            "Are you sure you want to {} all matching memories on remote server '{}'? [y/N]: ",
+                            action, client.base_url
+                        );
+                        std::io::stderr().flush()?;
+                        let mut input = String::new();
+                        std::io::stdin().read_line(&mut input)?;
+                        if !matches!(input.trim().to_lowercase().as_str(), "y" | "yes") {
+                            eprintln!("Operation cancelled.");
+                            return Ok(true);
+                        }
+                    } else {
+                        anyhow::bail!("Refusing to delete matching remote memories without confirmation. Pass --yes (or -y) to proceed non-interactively.");
+                    }
+                }
+                let status = if *hard {
+                    None
+                } else {
+                    Some(lightmem::MemoryStatus::Active)
+                };
+                let mut target_ids = Vec::new();
+                let mut offset = 0usize;
+                let page_size = 500usize;
+                loop {
+                    let page = client.list_filtered(
+                        page_size,
+                        offset,
+                        None,
+                        *category,
+                        status,
+                        *hard,
+                        None,
+                        None,
+                        None,
+                        &filter_tags,
+                        clean_session.as_deref(),
+                        None,
+                        lightmem::ListSort::Newest,
+                    )?;
+                    let batch_len = page.items.len();
+                    target_ids.extend(page.items.into_iter().map(|m| m.id));
+                    if batch_len < page_size || target_ids.len() >= page.total {
+                        break;
+                    }
+                    offset += batch_len;
+                }
+                let mut results = Vec::new();
+                for target_id in &target_ids {
+                    if client.forget(Some(target_id), false, *hard)? {
+                        results.push(target_id.clone());
+                    }
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "deleted": results.len(),
+                            "hard_deleted": *hard,
+                            "ids": results,
+                        }))?
+                    );
+                } else if results.is_empty() {
+                    println!("No matching memories found on remote server.");
+                } else {
+                    for target_id in &results {
+                        CliView::render_forget(target_id, true, *hard, false)?;
+                    }
+                }
             } else if ids.len() == 1 {
                 let target_id = &ids[0];
                 let ok = client.forget(Some(target_id), false, *hard)?;
@@ -432,18 +516,26 @@ pub fn handle_remote_command(
                     );
                 }
             } else {
-                anyhow::bail!("Provide a memory <ID> or pass '--all' to forget all memories.");
+                anyhow::bail!(
+                    "Provide memory ID(s), --tag, --type, or pass '--all' to delete memories."
+                );
             }
             Ok(true)
         }
 
-        Commands::Clear { soft, yes } => {
+        Commands::Clear {
+            hard,
+            soft,
+            no_backup: _,
+            yes,
+        } => {
+            let effective_hard = *hard && !*soft;
             if !*yes {
                 if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-                    let action = if !*soft {
+                    let action = if effective_hard {
                         "permanently clear"
                     } else {
-                        "soft-retire"
+                        "soft-delete"
                     };
                     eprint!(
                         "Are you sure you want to {} all memories on remote server '{}'? [y/N]: ",
@@ -460,8 +552,8 @@ pub fn handle_remote_command(
                     anyhow::bail!("Refusing to clear remote vault without confirmation. Pass --yes (or -y) to proceed non-interactively.");
                 }
             }
-            let removed = client.clear(*soft)?;
-            CliView::render_clear(removed, !*soft, Path::new(&client.base_url), json)?;
+            let removed = client.clear(!effective_hard)?;
+            CliView::render_clear(removed, effective_hard, Path::new(&client.base_url), json)?;
             Ok(true)
         }
 
@@ -738,6 +830,7 @@ pub fn handle_remote_command(
                     ..
                 } => "bundle import",
                 Commands::Restore { .. } => "restore",
+                Commands::Backup { .. } => "backup",
                 Commands::Import { .. } => "import",
                 Commands::Export { .. } => "export",
                 Commands::Reindex { .. } => "reindex",

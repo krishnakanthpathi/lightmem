@@ -1,3 +1,3 @@
 pub mod memory_controller;
 
-pub use memory_controller::{LightMem, MemoryController};
+pub use memory_controller::{BackupEntry, LightMem, MemoryController};

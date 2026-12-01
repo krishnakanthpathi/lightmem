@@ -995,7 +995,17 @@ fn handle_connection(
                             serde_json::json!({ "success": ok, "deleted": if ok { 1 } else { 0 } });
                         send_json(stream, 200, "OK", &res);
                     }
-                    Err(e) => send_error(stream, 500, "Internal Server Error", &e.to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("Ambiguous memory ID") || msg.contains("Multiple memories")
+                        {
+                            send_error(stream, 409, "Conflict", &msg);
+                        } else if msg.contains("cannot be empty") {
+                            send_error(stream, 400, "Bad Request", &msg);
+                        } else {
+                            send_error(stream, 500, "Internal Server Error", &msg);
+                        }
+                    }
                 }
             } else {
                 send_error(

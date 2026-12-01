@@ -10,7 +10,7 @@ pub use repositories::sqlite_repo as storage;
 pub use services::{bundle, connect, embeddings, exporter, importer, observer, reranker, search};
 
 // Primary SDK Re-exports
-pub use controllers::{LightMem, MemoryController};
+pub use controllers::{BackupEntry, LightMem, MemoryController};
 pub use models::identity::{
     inspect_vault_db, DefaultVaultStatus, IdentityEntry, IdentityRegistry, MemoryContext,
     MemoryScope, ResolvedConnection, VaultConnectionStatus, VaultStatusOverview,

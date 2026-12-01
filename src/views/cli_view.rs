@@ -668,7 +668,7 @@ impl CliView {
             Self::gold(&format!("({})", old_short)),
             Self::slate(&c.older_memory.content),
             if resolved {
-                Self::rose("[merged & retired]")
+                Self::rose("[merged & soft-deleted]")
             } else {
                 Self::gold("[active]")
             }
@@ -957,7 +957,7 @@ impl CliView {
             let action = if hard {
                 "Permanently deleted"
             } else {
-                "Retired (soft-expired)"
+                "Soft-deleted"
             };
             println!(
                 "{} {} memory {}",
@@ -1154,22 +1154,42 @@ impl CliView {
     }
 
     pub fn render_clear(removed: usize, hard: bool, db_path: &Path, json: bool) -> Result<()> {
+        Self::render_clear_with_backup(removed, hard, db_path, None, json)
+    }
+
+    pub fn render_clear_with_backup(
+        removed: usize,
+        hard: bool,
+        db_path: &Path,
+        backup_path: Option<&Path>,
+        json: bool,
+    ) -> Result<()> {
         if json {
-            let obj = serde_json::json!({
+            let mut obj = serde_json::json!({
                 "removed": removed,
                 "hard_deleted": hard,
                 "database": db_path.display().to_string(),
                 "attachments_purged": hard,
             });
+            if let Some(bp) = backup_path {
+                obj["backup_path"] = serde_json::json!(bp.display().to_string());
+            }
             println!("{}", serde_json::to_string_pretty(&obj)?);
             return Ok(());
         }
 
+        if let Some(bp) = backup_path {
+            println!(
+                "{} Safety backup saved: {}",
+                Self::emerald_bold("✓"),
+                Self::white_bold(&bp.display().to_string())
+            );
+        }
         let db_str = Self::format_path(db_path);
         let action = if hard {
             "Permanently wiped"
         } else {
-            "Soft-retired"
+            "Soft-deleted"
         };
         println!(
             "{} {} {} memories {} {}",
@@ -1345,6 +1365,60 @@ impl CliView {
                     att.filename, att.size_bytes, att.media_kind, dim, dur
                 );
             }
+        }
+        Ok(())
+    }
+
+    pub fn render_backups_list(
+        entries: &[crate::BackupEntry],
+        backup_dir: &Path,
+        json: bool,
+    ) -> Result<()> {
+        if json {
+            let obj = serde_json::json!({
+                "backup_dir": backup_dir.display().to_string(),
+                "count": entries.len(),
+                "backups": entries,
+            });
+            println!("{}", serde_json::to_string_pretty(&obj)?);
+            return Ok(());
+        }
+
+        if entries.is_empty() {
+            println!(
+                "{} No backups found in {}. Run '{}' to create one.",
+                Self::slate("○"),
+                Self::slate(&Self::format_path(backup_dir)),
+                Self::violet("lmem backup")
+            );
+            return Ok(());
+        }
+
+        println!(
+            "{} Backups in {} ({})",
+            Self::crimson_bold("📦"),
+            Self::white_bold(&Self::format_path(backup_dir)),
+            entries.len()
+        );
+        for (idx, entry) in entries.iter().enumerate() {
+            let marker = if idx == 0 {
+                Self::emerald_bold("[latest] ")
+            } else {
+                Self::slate("")
+            };
+            println!(
+                "  {}. {}{} {} {}",
+                idx + 1,
+                marker,
+                Self::white_bold(&entry.filename),
+                Self::slate(&format!("({} bytes)", entry.size_bytes)),
+                Self::gold(
+                    &entry
+                        .modified_at
+                        .format("%Y-%m-%d %H:%M:%S UTC")
+                        .to_string()
+                ),
+            );
         }
         Ok(())
     }

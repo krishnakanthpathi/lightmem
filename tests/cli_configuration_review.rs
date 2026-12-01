@@ -258,3 +258,130 @@ fn ambiguous_archived_titles_do_not_restore_an_arbitrary_record() {
     assert_eq!(f.json(&["restore", a, "--json"])["memory"]["id"], a);
     assert_eq!(f.json(&["stats", "--json"])["active_memories"], 1);
 }
+
+#[test]
+fn delete_is_soft_by_default_supports_aliases_filters_and_idempotency() {
+    let f = CliFixture::new();
+    f.demo();
+    let m1 = f.json(&["remember", "Temp staging key", "--tags", "temp", "--json"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let m2 = f.json(&["remember", "Temp build flag", "--tags", "temp", "--json"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let keep = f.json(&["remember", "Keep production DB", "--tags", "keep", "--json"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Primary `delete` is soft by default and produces clean "Soft-deleted" wording.
+    let del_human = f.run(&["delete", &m1]);
+    assert!(del_human.status.success());
+    let del_stdout = String::from_utf8_lossy(&del_human.stdout);
+    assert!(
+        !del_stdout.to_lowercase().contains("retir"),
+        "unexpected 'retir' wording in delete output: {del_stdout}"
+    );
+    assert!(del_stdout.contains("Soft-deleted"));
+
+    // Soft-delete is idempotent on already-deleted records.
+    let del_again = f.json(&["rm", &m1, "--json"]);
+    assert_eq!(del_again["success"], true);
+    assert_eq!(del_again["hard_deleted"], false);
+
+    // Filter delete with --tag --yes soft-deletes remaining active matches without touching unrelated items.
+    let tag_del = f.json(&["delete", "--tag", "temp", "--yes", "--json"]);
+    assert_eq!(tag_del["deleted"], 1);
+    assert_eq!(tag_del["hard_deleted"], false);
+    assert_eq!(tag_del["ids"][0], m2);
+
+    let stats = f.json(&["stats", "--json"]);
+    assert_eq!(stats["active_memories"], 1);
+    assert_eq!(stats["expired_memories"], 2);
+    assert_eq!(f.json(&["inspect", &keep, "--json"])["memory"]["id"], keep);
+}
+
+#[test]
+fn clear_defaults_safely_auto_backs_up_on_hard_wipe_and_restores_ttl_and_backups() {
+    let f = CliFixture::new();
+    f.demo();
+    let id1 = f.json(&[
+        "remember",
+        "Primary config rule",
+        "--title",
+        "Shared Title",
+        "--json",
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Soft-delete id1, create active id2 with identical title, then verify `restore "Shared Title"` picks expired id1.
+    assert!(f.run(&["delete", &id1, "--json"]).status.success());
+    let id2 = f.json(&[
+        "remember",
+        "Secondary config rule",
+        "--title",
+        "Shared Title",
+        "--ttl",
+        "30d",
+        "--json",
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!f.json(&["inspect", &id2, "--json"])["memory"]["expired_at"].is_null());
+
+    // `restore "Shared Title"` restores the soft-deleted copy cleanly without active collision.
+    let restored_dup = f.json(&["restore", "Shared Title", "--json"]);
+    assert_eq!(restored_dup["memory"]["id"], id1);
+    assert_eq!(restored_dup["memory"]["status"], "active");
+
+    // `restore <id2>` also clears future TTL expiration on an active memory.
+    let restored_ttl = f.json(&["restore", &id2, "--json"]);
+    assert_eq!(restored_ttl["memory"]["id"], id2);
+    assert!(restored_ttl["memory"]["expired_at"].is_null());
+
+    // `lmem clear --yes` is safe soft-delete by default (never wipes permanently).
+    let soft_clear = f.json(&["clear", "--yes", "--json"]);
+    assert_eq!(soft_clear["hard_deleted"], false);
+    assert_eq!(soft_clear["removed"], 2);
+    let stats_after_soft = f.json(&["stats", "--json"]);
+    assert_eq!(stats_after_soft["active_memories"], 0);
+    assert_eq!(stats_after_soft["total_memories"], 2);
+
+    // Restore id1 before permanent wipe so total > 0 triggers automatic safety backup.
+    assert!(f.run(&["restore", &id1, "--json"]).status.success());
+
+    let hard_clear = f.json(&["clear", "--hard", "--yes", "--json"]);
+    assert_eq!(hard_clear["hard_deleted"], true);
+    let auto_backup_path = hard_clear["backup_path"]
+        .as_str()
+        .expect("hard clear must emit auto-created backup_path");
+    assert!(Path::new(auto_backup_path).is_file());
+    assert_eq!(f.json(&["stats", "--json"])["total_memories"], 0);
+
+    let backups = f.json(&["backup", "--list", "--json"]);
+    assert_eq!(backups["count"], 1);
+
+    // Easy restore via `lmem restore --latest --yes` brings the vault back intact.
+    let restored_vault = f.json(&["restore", "--latest", "--yes", "--json"]);
+    assert_eq!(restored_vault["mode"], "restore");
+    assert_eq!(f.json(&["stats", "--json"])["total_memories"], 2);
+    assert_eq!(f.json(&["stats", "--json"])["active_memories"], 1);
+
+    // Verify `config --reset-db --yes` also creates a safety backup automatically and `lmem backup restore --latest` recovers.
+    let reset_out = f.json(&["config", "--reset-db", "--yes", "--json"]);
+    let reset_backup = reset_out["backup_path"]
+        .as_str()
+        .expect("config --reset-db must emit backup_path");
+    assert!(Path::new(reset_backup).is_file());
+    assert_eq!(f.json(&["stats", "--json"])["total_memories"], 0);
+    assert_eq!(f.json(&["backup", "--list", "--json"])["count"], 2);
+
+    let via_backup_sub = f.json(&["backup", "restore", "--latest", "--yes", "--json"]);
+    assert_eq!(via_backup_sub["mode"], "restore");
+    assert_eq!(f.json(&["stats", "--json"])["total_memories"], 2);
+}

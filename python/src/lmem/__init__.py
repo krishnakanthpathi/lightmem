@@ -18,7 +18,7 @@ from .models import (
 )
 from .binary import get_binary_path
 
-__version__ = "0.12.2"
+__version__ = "0.13.0"
 __all__ = [
     "LightMem",
     "AttachmentMetadata",

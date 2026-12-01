@@ -28,7 +28,7 @@ lmem conflicts
 Visual Diff Display:
 ```
   01/02. [fact] PostgreSQL port is changed to 5433 ▰▰▰▰▰▰▰▰▰▰ 95% sim · 100% overlap
-     ├─ [OLDER · 2026-10-31 06:07:42 UTC] (abc9c38e) PostgreSQL database port changed to 5433 [merged & retired]
+     ├─ [OLDER · 2026-10-31 06:07:42 UTC] (abc9c38e) PostgreSQL database port changed to 5433 [merged & soft-deleted]
      ╰─ [NEWER · 2026-10-31 06:08:22 UTC] (fabe6b06) PostgreSQL port is changed to 5433 [active]
 ```
 
@@ -41,7 +41,7 @@ Visual Diff Display:
 lmem conflicts
 ```
 Prompts for each detected conflict pair:
-* `[y]es`: Merges pair (prioritizes newer facts, unions tags, retires older record).
+* `[y]es`: Merges pair (prioritizes newer facts, unions tags, soft-deletes older record).
 * `[n]o`: Skips to next candidate pair without modifying either record.
 * `[a]ll`: Merges current and all remaining conflict pairs automatically.
 * `[q]uit`: Exits without processing remaining pairs.

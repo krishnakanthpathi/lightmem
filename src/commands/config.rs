@@ -397,6 +397,7 @@ pub fn handle_config(
     dry_run: bool,
     test: bool,
     reset_db: bool,
+    no_backup: bool,
     yes: bool,
     remote: Option<String>,
     api_key: Option<String>,
@@ -596,10 +597,15 @@ pub fn handle_config(
     if reset_db {
         let lm = open_controller(effective_db, global, connection)?;
         let db_path = lm.db_path().to_path_buf();
+        let backup_path = if !no_backup {
+            lm.auto_backup_before_wipe()?
+        } else {
+            None
+        };
         let removed = lm.clear_all(true)?;
         drop(lm);
         remove_db_files(&db_path);
-        CliView::render_clear(removed, true, &db_path, json)?;
+        CliView::render_clear_with_backup(removed, true, &db_path, backup_path.as_deref(), json)?;
         return Ok(());
     }
 

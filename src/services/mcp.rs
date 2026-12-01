@@ -820,27 +820,30 @@ impl McpServer {
             }),
             json!({
                 "name": "forget",
-                "description": "Forget / soft-retire or permanently delete one or more memories by ID/title (or all with all:true & yes:true)",
+                "description": "Soft-delete or permanently delete one or more memories by ID/title (or all with all:true & yes:true)",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string", "description": "Single memory ID, title, or prefix" },
-                        "ids": { "type": "array", "items": { "type": "string" }, "description": "Multiple memory IDs/titles to forget" },
-                        "all": { "type": "boolean", "description": "Forget all memories in vault (requires yes: true)" },
+                        "ids": { "type": "array", "items": { "type": "string" }, "description": "Multiple memory IDs/titles to delete" },
+                        "all": { "type": "boolean", "description": "Delete all memories in vault (requires yes: true)" },
                         "yes": { "type": "boolean", "description": "Explicit confirmation when all: true" },
-                        "hard": { "type": "boolean", "description": "Permanently delete instead of soft-retiring (default: false)" }
+                        "hard": { "type": "boolean", "description": "Permanently delete instead of soft-deleting (default: false)" },
+                        "no_backup": { "type": "boolean", "description": "Skip automatic safety backup before permanent all:true delete" }
                     }
                 }
             }),
             json!({
                 "name": "clear",
-                "description": "Soft-retire or permanently wipe all memories in the active vault (requires yes: true)",
+                "description": "Soft-delete or permanently wipe all memories in the active vault (requires yes: true; soft-deletes by default)",
                 "inputSchema": {
                     "type": "object",
                     "required": ["yes"],
                     "properties": {
                         "yes": { "type": "boolean", "description": "Explicit confirmation required to clear vault" },
-                        "soft": { "type": "boolean", "description": "Soft-retire instead of permanently deleting (default: false)" }
+                        "soft": { "type": "boolean", "description": "Soft-delete instead of permanently deleting (default: true)" },
+                        "hard": { "type": "boolean", "description": "Permanently wipe instead of soft-deleting (default: false)" },
+                        "no_backup": { "type": "boolean", "description": "Skip automatic safety backup before permanent wipe" }
                     }
                 }
             }),
@@ -1382,13 +1385,26 @@ impl McpServer {
                         yes,
                         "Forgetting all memories requires explicit confirmation: pass yes=true"
                     );
+                    let no_backup = args
+                        .get("no_backup")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let backup_path = if hard && !no_backup {
+                        lm.auto_backup_before_wipe()?
+                    } else {
+                        None
+                    };
                     let removed = lm.clear_all(hard)?;
-                    return Ok(json!({
+                    let mut res = json!({
                         "all": true,
                         "forgotten": true,
                         "count": removed,
                         "hard_delete": hard
-                    }));
+                    });
+                    if let Some(bp) = backup_path {
+                        res["backup_path"] = json!(bp.display().to_string());
+                    }
+                    return Ok(res);
                 }
                 if let Some(ids_arr) = args.get("ids").and_then(|v| v.as_array()) {
                     let mut items = Vec::new();
@@ -1419,12 +1435,29 @@ impl McpServer {
                     yes,
                     "Clearing the vault requires explicit confirmation: pass yes=true"
                 );
-                let soft = args.get("soft").and_then(|v| v.as_bool()).unwrap_or(false);
+                let hard_arg = args.get("hard").and_then(|v| v.as_bool()).unwrap_or(false);
+                let soft = args
+                    .get("soft")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!hard_arg);
+                let no_backup = args
+                    .get("no_backup")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let backup_path = if !soft && !no_backup {
+                    lm.auto_backup_before_wipe()?
+                } else {
+                    None
+                };
                 let removed = lm.clear_all(!soft)?;
-                Ok(json!({
+                let mut res = json!({
                     "cleared": removed,
                     "soft": soft
-                }))
+                });
+                if let Some(bp) = backup_path {
+                    res["backup_path"] = json!(bp.display().to_string());
+                }
+                Ok(res)
             }
 
             "stats" => {

@@ -386,15 +386,21 @@ pub fn run(cli: Cli) -> Result<()> {
 
         Commands::Deduplicate => manage::handle_dedup(cli.json, effective_db, global, connection),
 
-        Commands::Forget {
+        Commands::Delete {
             ids,
             all,
+            tag,
+            category,
             hard,
+            no_backup,
             yes,
-        } => manage::handle_forget(
+        } => manage::handle_delete(
             ids,
             all,
+            tag,
+            category,
             hard,
+            no_backup,
             yes,
             cli.json,
             effective_db,
@@ -402,13 +408,55 @@ pub fn run(cli: Cli) -> Result<()> {
             connection,
         ),
 
-        Commands::Restore { term } => {
-            manage::handle_restore(term, cli.json, effective_db, global, connection)
-        }
+        Commands::Restore {
+            term,
+            backup,
+            latest,
+            merge,
+            replace,
+            yes,
+        } => manage::handle_restore(
+            term,
+            backup,
+            latest,
+            merge,
+            replace,
+            yes,
+            cli.json,
+            effective_db,
+            global,
+            connection,
+        ),
 
-        Commands::Clear { soft, yes } => {
-            manage::handle_clear(soft, yes, cli.json, effective_db, global, connection)
-        }
+        Commands::Clear {
+            hard,
+            soft,
+            no_backup,
+            yes,
+        } => manage::handle_clear(
+            hard,
+            soft,
+            no_backup,
+            yes,
+            cli.json,
+            effective_db,
+            global,
+            connection,
+        ),
+
+        Commands::Backup {
+            output,
+            list,
+            action,
+        } => manage::handle_backup(
+            output,
+            list,
+            action,
+            cli.json,
+            effective_db,
+            global,
+            connection,
+        ),
 
         Commands::Export {
             format,
@@ -593,6 +641,7 @@ pub fn run(cli: Cli) -> Result<()> {
             dry_run,
             test,
             reset_db,
+            no_backup,
             yes,
             remote,
             api_key,
@@ -617,6 +666,7 @@ pub fn run(cli: Cli) -> Result<()> {
             dry_run,
             test,
             reset_db,
+            no_backup,
             yes,
             remote,
             api_key,

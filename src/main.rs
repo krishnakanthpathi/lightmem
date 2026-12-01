@@ -338,38 +338,98 @@ pub enum Commands {
     #[command(alias = "dedup")]
     Deduplicate,
 
-    /// Forget or expire one or more memories by ID/prefix/title (or all memories with --all)
-    Forget {
-        /// Memory ID(s), prefix(es), or unique exact title(s) to forget (omit when using --all)
+    /// Soft-delete one or more memories by ID/prefix/title/filter (use --hard for permanent delete; aliases: forget, rm, del)
+    #[command(visible_aliases = ["forget", "rm", "del"])]
+    Delete {
+        /// Memory ID(s), prefix(es), or unique exact title(s) to delete (omit with --all/--tag/--type)
         #[arg(num_args = 0..)]
         ids: Vec<String>,
 
-        /// Forget all memories in the database
-        #[arg(long, conflicts_with = "ids")]
+        /// Delete all active memories in the database
+        #[arg(long, conflicts_with_all = ["ids", "tag", "category"])]
         all: bool,
 
-        /// Permanently delete instead of soft-retiring
+        /// Delete all memories matching tag (repeatable or comma-separated)
+        #[arg(long, visible_alias = "tags", value_delimiter = ',')]
+        tag: Vec<String>,
+
+        /// Delete all memories matching category (preference, fact, decision, task, entity, relationship)
+        #[arg(short = 't', long = "type")]
+        category: Option<MemoryType>,
+
+        /// Permanently delete instead of soft-deleting (cannot be restored)
         #[arg(long)]
         hard: bool,
 
-        /// Approve forgetting all memories without interactive confirmation
+        /// Skip automatic safety backup before permanent wipe (--all --hard)
+        #[arg(long)]
+        no_backup: bool,
+
+        /// Approve deleting multiple memories (--all, --tag, --type) without interactive confirmation
         #[arg(short = 'y', long, visible_alias = "force")]
         yes: bool,
     },
 
-    /// Restore an archived memory by ID, prefix, or exact title (clears its old TTL)
-    Restore { term: String },
+    /// Restore a soft-deleted memory by ID/prefix/title, or restore the vault from a backup ZIP
+    Restore {
+        /// Soft-deleted memory ID, prefix, or exact title (omit when using --backup or --latest)
+        #[arg(required_unless_present_any = ["backup", "latest"])]
+        term: Option<String>,
 
-    /// Delete / wipe the entire memory database (aliases: purge, reset)
-    #[command(visible_aliases = ["purge", "reset"])]
-    Clear {
-        /// Soft-retire all memories instead of permanently deleting the database
-        #[arg(long)]
-        soft: bool,
+        /// Restore the entire vault from a backup .zip file
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["term", "latest"])]
+        backup: Option<PathBuf>,
 
-        /// Approve wiping without interactive confirmation
+        /// Restore the most recent backup from <vault_dir>/backups/
+        #[arg(long, conflicts_with_all = ["term", "backup"])]
+        latest: bool,
+
+        /// Merge backup into existing memories instead of replacing the vault
+        #[arg(long, conflicts_with = "replace")]
+        merge: bool,
+
+        /// Replace the entire vault with the backup without interactive confirmation
+        #[arg(long, conflicts_with = "merge")]
+        replace: bool,
+
+        /// Approve replacing the vault from a backup without interactive confirmation
         #[arg(short = 'y', long, visible_alias = "force")]
         yes: bool,
+    },
+
+    /// Soft-delete all memories in the database (use --hard for permanent wipe; aliases: purge, reset)
+    #[command(visible_aliases = ["purge", "reset"])]
+    Clear {
+        /// Permanently delete all memories and attachments instead of soft-deleting
+        #[arg(long, conflicts_with = "soft")]
+        hard: bool,
+
+        /// Soft-delete all memories instead of permanently deleting (default)
+        #[arg(long, conflicts_with = "hard")]
+        soft: bool,
+
+        /// Skip automatic safety backup before permanent wipe (--hard)
+        #[arg(long)]
+        no_backup: bool,
+
+        /// Approve clearing/wiping without interactive confirmation
+        #[arg(short = 'y', long, visible_alias = "force")]
+        yes: bool,
+    },
+
+    /// Create, list, or restore full portable vault backups in <vault_dir>/backups/
+    #[command(visible_aliases = ["backups"])]
+    Backup {
+        /// Output .zip file path or directory (defaults to <vault_dir>/backups/lightmem_backup_<timestamp>.zip)
+        #[arg(short = 'o', long, visible_alias = "save-to")]
+        output: Option<PathBuf>,
+
+        /// List existing backups in <vault_dir>/backups/ (newest first)
+        #[arg(long, conflicts_with = "output")]
+        list: bool,
+
+        #[command(subcommand)]
+        action: Option<BackupCommand>,
     },
 
     /// Export memories to Open Knowledge Format (OKF), lossless JSON backup, or compressed DB transfer bundle (.zip)
@@ -592,6 +652,10 @@ pub enum Commands {
         /// Permanently delete the selected local vault; requires --yes
         #[arg(long, requires = "yes", conflicts_with_all = ["preset", "backend", "onnx_model", "download", "url", "model", "reranker", "entity_extraction", "ollama_api_key", "remote", "api_key", "clear_remote", "reload"])]
         reset_db: bool,
+
+        /// Skip automatic safety backup before --reset-db
+        #[arg(long, requires = "reset_db")]
+        no_backup: bool,
 
         /// Approve migration of the selected database when the embedding model changes
         #[arg(short = 'y', long)]
@@ -949,6 +1013,35 @@ pub fn parse_exact_date(s: &str) -> Result<NaiveDate> {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum BackupCommand {
+    /// Restore a vault backup (.zip) from <vault_dir>/backups/ or an explicit file path
+    Restore {
+        /// Path to backup .zip file (omit when using --latest)
+        #[arg(required_unless_present = "latest")]
+        file: Option<PathBuf>,
+
+        /// Restore the most recent backup from <vault_dir>/backups/
+        #[arg(long, conflicts_with = "file")]
+        latest: bool,
+
+        /// Merge backup into existing memories instead of replacing the vault
+        #[arg(long, conflicts_with = "replace")]
+        merge: bool,
+
+        /// Replace the entire vault with the backup without keeping current memories
+        #[arg(long, conflicts_with = "merge")]
+        replace: bool,
+
+        /// Approve replacing the vault without interactive confirmation
+        #[arg(short = 'y', long, visible_alias = "force")]
+        yes: bool,
+    },
+
+    /// List existing backups in <vault_dir>/backups/ (newest first)
+    List,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum BundleCommand {
     /// Export active vault into a single compressed transfer .zip file containing the database and all video/photo media files
     Export {
@@ -1114,9 +1207,10 @@ fn extract_subcommand_name(cli: &Cli) -> String {
         Some(Commands::Inspect { .. }) => "inspect",
         Some(Commands::Update { .. }) => "update",
         Some(Commands::Deduplicate) => "deduplicate",
-        Some(Commands::Forget { .. }) => "forget",
+        Some(Commands::Delete { .. }) => "delete",
         Some(Commands::Restore { .. }) => "restore",
         Some(Commands::Clear { .. }) => "clear",
+        Some(Commands::Backup { .. }) => "backup",
         Some(Commands::Export { .. }) => "export",
         Some(Commands::Import { .. }) => "import",
         Some(Commands::Bundle { .. }) => "bundle",

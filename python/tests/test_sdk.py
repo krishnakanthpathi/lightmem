@@ -36,8 +36,8 @@ class TestLightMemSDK(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_package_exports(self):
-        self.assertEqual(lmem.__version__, "0.12.2")
-        self.assertEqual(lightmem.__version__, "0.12.2")
+        self.assertEqual(lmem.__version__, "0.13.0")
+        self.assertEqual(lightmem.__version__, "0.13.0")
         self.assertTrue(callable(lmem.LightMem))
         self.assertTrue(callable(lightmem.LightMem))
         self.assertTrue(Path(self.client.binary_path).is_file())
@@ -374,6 +374,31 @@ class TestLightMemSDK(unittest.TestCase):
             self.assertFalse(cleared["hard_deleted"])
             self.assertEqual(cleared["removed"], 2)
             self.assertEqual(self.client.list(status="active").total, 0)
+            self.assertEqual(self.client.list(status="all").total, 2)
+
+            # New SDK helpers: default safe clear(), delete(tags=...), backup(), list_backups(), restore_backup()
+            self.client.restore(m1.id)
+            self.client.restore(m2.id)
+            tag_del = self.client.delete(tags=["replica"], yes=True)
+            self.assertEqual(tag_del["deleted"], 1)
+            self.assertFalse(tag_del["hard_deleted"])
+            self.assertEqual(self.client.list(status="active").total, 1)
+
+            bkp = self.client.backup()
+            self.assertTrue(Path(bkp["path"]).is_file())
+            listed_bkps = self.client.list_backups()
+            self.assertGreaterEqual(listed_bkps["count"], 1)
+
+            default_clear = self.client.clear(yes=True)
+            self.assertFalse(default_clear["hard_deleted"])
+            self.assertEqual(self.client.list(status="active").total, 0)
+
+            hard_clear = self.client.clear(hard=True, yes=True)
+            self.assertTrue(hard_clear["hard_deleted"])
+            self.assertTrue(Path(hard_clear["backup_path"]).is_file())
+            self.assertEqual(self.client.list(status="all").total, 0)
+
+            self.client.restore_backup(latest=True, yes=True)
             self.assertEqual(self.client.list(status="all").total, 2)
 
             with self.assertRaises(RuntimeError):
