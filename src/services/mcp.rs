@@ -147,6 +147,12 @@ impl McpServer {
                 | "bundle_import"
                 | "bundle_info"
                 | "history"
+                | "skill_search"
+                | "skill_read"
+                | "skill_list"
+                | "skill_add"
+                | "skill_sync"
+                | "skill_remove"
         )
     }
 
@@ -927,6 +933,76 @@ impl McpServer {
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
+                }
+            }),
+            json!({
+                "name": "skill_search",
+                "description": "Search indexed agent skills in skills.db using keyword extraction + FTS5 BM25 matching and return matching skills",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": { "type": "string", "description": "User prompt or task description to match against skills" },
+                        "limit": { "type": "integer", "description": "Maximum matching skills to return (default: 3)" },
+                        "min_similarity": { "type": "number", "description": "Optional minimum keyword match score (0.0 - 1.0)" },
+                        "include_body": { "type": "boolean", "description": "Include full SKILL.md markdown instructions (default: false)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "skill_read",
+                "description": "Read a skill's SKILL.md or an extra inside file (script, reference doc) by name",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string", "description": "Skill name" },
+                        "file": { "type": "string", "description": "Optional relative path inside the skill folder" }
+                    }
+                }
+            }),
+            json!({
+                "name": "skill_list",
+                "description": "List all indexed skills and extracted keywords",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }),
+            json!({
+                "name": "skill_add",
+                "description": "Add a skill folder containing SKILL.md into ~/.lightmem/skills/ and index it into skills.db",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string", "description": "Path to folder containing SKILL.md" },
+                        "name": { "type": "string", "description": "Optional skill name override" },
+                        "symlink": { "type": "boolean", "description": "Symlink instead of copying (default: false)" },
+                        "skip_files": { "type": "boolean", "description": "Skip extra files and index only SKILL.md (default: false)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "skill_sync",
+                "description": "Incrementally index added, modified, or removed skill folders in ~/.lightmem/skills/",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "skip_files": { "type": "boolean", "description": "Skip extra files inside folders (default: false)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "skill_remove",
+                "description": "Remove an indexed skill from skills.db (and optionally purge its folder)",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string", "description": "Skill name to remove" },
+                        "purge_files": { "type": "boolean", "description": "Also delete folder from ~/.lightmem/skills/ (default: false)" }
+                    }
                 }
             }),
         ]
@@ -1914,6 +1990,110 @@ impl McpServer {
                 }))
             }
 
+            "skill_search" => {
+                let query = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .context("Missing required parameter: query")?;
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                let min_similarity = args
+                    .get("min_similarity")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32);
+                let include_body = args
+                    .get("include_body")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let sc = lm.open_skills()?;
+                let hits = sc.search(query, limit, min_similarity, include_body)?;
+                Ok(serde_json::to_value(&hits)?)
+            }
+
+            "skill_read" => {
+                let skill_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .context("Missing required parameter: name")?;
+                let file = args.get("file").and_then(|v| v.as_str());
+                let sc = lm.open_skills()?;
+                let (skill, content, extra_files) = sc.get(skill_name, file)?;
+                Ok(json!({
+                    "skill": skill,
+                    "file": file.unwrap_or("SKILL.md"),
+                    "content": content,
+                    "extra_files": extra_files,
+                }))
+            }
+
+            "skill_list" => {
+                let sc = lm.open_skills()?;
+                let (skills, meta) = sc.list()?;
+                Ok(json!({
+                    "meta": meta,
+                    "skills": skills,
+                }))
+            }
+
+            "skill_add" => {
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .context("Missing required parameter: path")?;
+                let opts = crate::models::SkillAddOptions {
+                    name: args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string),
+                    symlink: args
+                        .get("symlink")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    skip_files: args
+                        .get("skip_files")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    ..crate::models::SkillAddOptions::default()
+                };
+                let sc = lm.open_skills()?;
+                let skill = sc.add_folder(&PathBuf::from(path), opts)?;
+                Ok(json!({
+                    "skill": skill,
+                    "keyword_extractor": sc.keyword_extractor_label(),
+                }))
+            }
+
+            "skill_sync" => {
+                let skip_files = args
+                    .get("skip_files")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let opts = crate::models::SkillAddOptions {
+                    skip_files,
+                    ..crate::models::SkillAddOptions::default()
+                };
+                let sc = lm.open_skills()?;
+                let report = sc.sync(opts)?;
+                Ok(serde_json::to_value(&report)?)
+            }
+
+            "skill_remove" => {
+                let skill_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .context("Missing required parameter: name")?;
+                let purge_files = args
+                    .get("purge_files")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let sc = lm.open_skills()?;
+                let removed = sc.remove(skill_name, purge_files)?;
+                Ok(json!({
+                    "name": skill_name,
+                    "removed": removed,
+                    "purge_files": purge_files,
+                }))
+            }
+
             other => anyhow::bail!("Unknown tool: {}", other),
         }
     }
@@ -2041,6 +2221,12 @@ mod tests {
         assert!(tool_names.contains(&"graph"));
         assert!(tool_names.contains(&"tags"));
         assert!(tool_names.contains(&"restore"));
+        assert!(tool_names.contains(&"skill_search"));
+        assert!(tool_names.contains(&"skill_read"));
+        assert!(tool_names.contains(&"skill_list"));
+        assert!(tool_names.contains(&"skill_add"));
+        assert!(tool_names.contains(&"skill_sync"));
+        assert!(tool_names.contains(&"skill_remove"));
     }
 
     #[test]

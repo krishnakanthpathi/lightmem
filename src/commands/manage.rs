@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use lightmem::{
     AttachmentInput, CliView, EntityFilter, HistoryService, IdentityRegistry, LightMemConfig,
-    ListSort, MemoryStatus, MemoryType, ResolvedConnection,
+    ListSort, MdView, MemoryStatus, MemoryType, OutputFormat, ResolvedConnection,
 };
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -13,17 +13,21 @@ use super::context::{
 };
 use crate::parse_tag_list;
 
-pub fn handle_status(json: bool, default_db: PathBuf) -> Result<()> {
+pub fn handle_status(fmt: OutputFormat, default_db: PathBuf) -> Result<()> {
     let registry = IdentityRegistry::open_default()?;
     let overview = registry.status_overview(default_db)?;
-    CliView::render_vault_status_overview(&overview, json)
+    if fmt.is_md() {
+        MdView::render_vault_status_overview(&overview)
+    } else {
+        CliView::render_vault_status_overview(&overview, fmt.is_json())
+    }
 }
 
 pub fn handle_context(
     connection: Option<&ResolvedConnection>,
     effective_db: Option<&Path>,
     global: bool,
-    json: bool,
+    fmt: OutputFormat,
 ) -> Result<()> {
     let value = match connection {
         Some(connection) => serde_json::to_value(connection)?,
@@ -36,7 +40,11 @@ pub fn handle_context(
             })
         }
     };
-    CliView::render_context(&value, json)
+    if fmt.is_md() {
+        MdView::render_context(&value)
+    } else {
+        CliView::render_context(&value, fmt.is_json())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56,7 +64,7 @@ pub fn handle_list(
     path: bool,
     open: bool,
     session: Option<&str>,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -100,8 +108,10 @@ pub fn handle_list(
         if open {
             open_files_in_default_app(&all_paths);
         }
-        if json {
+        if fmt.is_json() {
             println!("{}", serde_json::to_string_pretty(&all_paths)?);
+        } else if fmt.is_md() {
+            MdView::render_paths(&all_paths)?;
         } else {
             for p in all_paths {
                 println!("{}", p.display());
@@ -112,7 +122,7 @@ pub fn handle_list(
         if open {
             open_files_in_default_app(&all_saved);
         }
-        if json {
+        if fmt.is_json() {
             let mut val = serde_json::to_value(&paginated)?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
@@ -136,6 +146,8 @@ pub fn handle_list(
                 }
             }
             println!("{}", serde_json::to_string_pretty(&val)?);
+        } else if fmt.is_md() {
+            MdView::render_paginated_list(&paginated, lm.db_path(), Some(&all_saved))?;
         } else {
             CliView::render_paginated_list(&paginated, lm.db_path(), false)?;
             if !all_saved.is_empty() {
@@ -155,7 +167,11 @@ pub fn handle_list(
             let all_paths = lm.materialize_memories_attachments(&ids, None)?;
             open_files_in_default_app(&all_paths);
         }
-        CliView::render_paginated_list(&paginated, lm.db_path(), json)?;
+        if fmt.is_md() {
+            MdView::render_paginated_list(&paginated, lm.db_path(), None)?;
+        } else {
+            CliView::render_paginated_list(&paginated, lm.db_path(), fmt.is_json())?;
+        }
     }
     Ok(())
 }
@@ -165,12 +181,13 @@ pub fn handle_inspect(
     save_to: Option<PathBuf>,
     path: bool,
     open: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
+    let json = fmt.is_json();
     if path {
         let mut ids = Vec::new();
         for term in &terms {
@@ -209,6 +226,8 @@ pub fn handle_inspect(
         }
         if json {
             println!("{}", serde_json::to_string_pretty(&all_paths)?);
+        } else if fmt.is_md() {
+            MdView::render_paths(&all_paths)?;
         } else {
             for p in all_paths {
                 println!("{}", p.display());
@@ -239,6 +258,9 @@ pub fn handle_inspect(
                     "saved_attachments": saved_paths,
                 });
                 println!("{}", serde_json::to_string_pretty(&obj)?);
+            } else if fmt.is_md() {
+                let slice = [(&record, links.as_slice(), saved_paths.as_slice())];
+                MdView::render_inspect_list(&slice, lm.db_path())?;
             } else {
                 CliView::render_inspect(&record, &links, lm.db_path(), json)?;
                 if !saved_paths.is_empty() && !json {
@@ -296,6 +318,7 @@ pub fn handle_inspect(
         }
         let mut offset_idx = 0usize;
         let mut json_items = Vec::new();
+        let mut md_items = Vec::new();
         for record in records {
             let links = lm.get_links(&record.id).unwrap_or_default();
             let saved_paths = if save_to.is_some() {
@@ -320,6 +343,8 @@ pub fn handle_inspect(
                         "links": links,
                     }));
                 }
+            } else if fmt.is_md() {
+                md_items.push((record, links, saved_paths));
             } else {
                 CliView::render_inspect(&record, &links, lm.db_path(), false)?;
                 if !saved_paths.is_empty() {
@@ -337,6 +362,13 @@ pub fn handle_inspect(
         }
         if json {
             println!("{}", serde_json::to_string_pretty(&json_items)?);
+        } else if fmt.is_md() {
+            let refs: Vec<(&lightmem::MemoryRecord, &[lightmem::MemoryLink], &[PathBuf])> =
+                md_items
+                    .iter()
+                    .map(|(r, l, s)| (r, l.as_slice(), s.as_slice()))
+                    .collect();
+            MdView::render_inspect_list(&refs, lm.db_path())?;
         }
     }
     Ok(())
@@ -357,13 +389,13 @@ pub fn handle_update(
     provenance: Option<String>,
     files: Vec<PathBuf>,
     refresh_entities: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
-    if !migrate_embeddings(&lm, false, json, false)? {
+    if !migrate_embeddings(&lm, false, fmt.is_machine(), false)? {
         return Ok(());
     }
     let parsed_tags = tags.map(|t| parse_tag_list(&[t]));
@@ -393,25 +425,33 @@ pub fn handle_update(
         refresh_entities,
     )?;
     let links = lm.get_links(&updated.id)?;
-    if !json {
+    if fmt.is_md() {
+        let slice = [(&updated, links.as_slice(), &[][..])];
+        return MdView::render_inspect_list(&slice, lm.db_path());
+    }
+    if !fmt.is_json() {
         println!(
             "\n  {} {}",
             CliView::emerald_bold("✓"),
             CliView::emerald_bold("Memory updated in-place")
         );
     }
-    CliView::render_inspect(&updated, &links, lm.db_path(), json)
+    CliView::render_inspect(&updated, &links, lm.db_path(), fmt.is_json())
 }
 
 pub fn handle_dedup(
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
     let merged = lm.deduplicate()?;
-    CliView::render_dedup(merged, json)
+    if fmt.is_md() {
+        MdView::render_dedup(merged)
+    } else {
+        CliView::render_dedup(merged, fmt.is_json())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,17 +463,19 @@ pub fn handle_delete(
     hard: bool,
     no_backup: bool,
     yes: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
     let filter_tags = parse_tag_list(&tag);
+    let json = fmt.is_json();
+    let machine = fmt.is_machine();
     if all {
         let db_path = lm.db_path().to_path_buf();
         if !yes {
-            if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            if !machine && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
                 let action = if hard {
                     "permanently delete"
                 } else {
@@ -467,14 +509,24 @@ pub fn handle_delete(
         if hard {
             remove_db_files(&db_path);
         }
-        CliView::render_clear_with_backup(removed, hard, &db_path, backup_path.as_deref(), json)?;
+        if fmt.is_md() {
+            MdView::render_clear(removed, hard, &db_path, backup_path.as_deref())?;
+        } else {
+            CliView::render_clear_with_backup(
+                removed,
+                hard,
+                &db_path,
+                backup_path.as_deref(),
+                json,
+            )?;
+        }
     } else if category.is_some() || !filter_tags.is_empty() {
         anyhow::ensure!(
             ids.is_empty(),
             "Do not combine positional IDs with --tag or --type filters"
         );
         if !yes {
-            if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            if !machine && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
                 let action = if hard {
                     "permanently delete"
                 } else {
@@ -519,6 +571,8 @@ pub fn handle_delete(
                     "results": results,
                 }))?
             );
+        } else if fmt.is_md() {
+            MdView::render_delete_batch(&deleted_ids, hard)?;
         } else if deleted_ids.is_empty() {
             println!("No matching memories found.");
         } else {
@@ -529,7 +583,11 @@ pub fn handle_delete(
     } else if ids.len() == 1 {
         let target_id = &ids[0];
         let ok = lm.forget(target_id, hard)?;
-        CliView::render_forget(target_id, ok, hard, json)?;
+        if fmt.is_md() {
+            MdView::render_forget(target_id, ok, hard)?;
+        } else {
+            CliView::render_forget(target_id, ok, hard, json)?;
+        }
         if !ok {
             return Err(
                 AlreadyHandledError::new(format!("Memory '{}' not found", target_id)).into(),
@@ -537,6 +595,7 @@ pub fn handle_delete(
         }
     } else if ids.len() > 1 {
         let mut results = Vec::with_capacity(ids.len());
+        let mut md_ids = Vec::new();
         let mut all_ok = true;
         for target_id in &ids {
             let ok = lm.forget(target_id, hard)?;
@@ -549,12 +608,18 @@ pub fn handle_delete(
                     "success": ok,
                     "hard_deleted": hard,
                 }));
+            } else if fmt.is_md() {
+                if ok {
+                    md_ids.push(target_id.clone());
+                }
             } else {
                 CliView::render_forget(target_id, ok, hard, false)?;
             }
         }
         if json {
             println!("{}", serde_json::to_string_pretty(&results)?);
+        } else if fmt.is_md() {
+            MdView::render_delete_batch(&md_ids, hard)?;
         }
         if !all_ok {
             return Err(AlreadyHandledError::new("One or more memories were not found").into());
@@ -571,7 +636,7 @@ fn restore_from_backup_file(
     replace: bool,
     merge: bool,
     yes: bool,
-    json: bool,
+    fmt: OutputFormat,
 ) -> Result<()> {
     let mut effective_replace = replace;
     if !replace && !merge {
@@ -579,7 +644,10 @@ fn restore_from_backup_file(
         if stats.total_memories > 0 {
             if yes {
                 effective_replace = true;
-            } else if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            } else if !fmt.is_machine()
+                && std::io::stdin().is_terminal()
+                && std::io::stderr().is_terminal()
+            {
                 eprint!(
                     "Vault '{}' already contains {} memories. Replace entire vault with backup '{}'? (Pass --merge to merge instead) [y/N]: ",
                     lm.db_path().display(),
@@ -604,7 +672,11 @@ fn restore_from_backup_file(
         }
     }
     let res = lm.import_bundle(backup_file, effective_replace, merge)?;
-    CliView::render_bundle_import(&res, json)
+    if fmt.is_md() {
+        MdView::render_bundle_import(&res)
+    } else {
+        CliView::render_bundle_import(&res, fmt.is_json())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -615,7 +687,7 @@ pub fn handle_restore(
     merge: bool,
     replace: bool,
     yes: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -623,10 +695,10 @@ pub fn handle_restore(
     let lm = open_controller(effective_db, global, connection)?;
     if latest {
         let file = lm.resolve_latest_backup()?;
-        return restore_from_backup_file(&lm, &file, replace, merge, yes, json);
+        return restore_from_backup_file(&lm, &file, replace, merge, yes, fmt);
     }
     if let Some(file) = backup {
-        return restore_from_backup_file(&lm, &file, replace, merge, yes, json);
+        return restore_from_backup_file(&lm, &file, replace, merge, yes, fmt);
     }
     let term =
         term.context("Provide a soft-deleted memory ID/title, or pass --backup <FILE> / --latest")?;
@@ -638,18 +710,22 @@ pub fn handle_restore(
         .unwrap_or(false)
         && path_candidate.is_file()
     {
-        return restore_from_backup_file(&lm, path_candidate, replace, merge, yes, json);
+        return restore_from_backup_file(&lm, path_candidate, replace, merge, yes, fmt);
     }
     anyhow::ensure!(
         !merge && !replace,
         "--merge and --replace apply only when restoring a backup (--backup <FILE> or --latest)"
     );
     let memory = lm.restore_memory(&term)?;
-    if !json {
+    let links = lm.get_links(&memory.id)?;
+    if fmt.is_md() {
+        let slice = [(&memory, links.as_slice(), &[][..])];
+        return MdView::render_inspect_list(&slice, lm.db_path());
+    }
+    if !fmt.is_json() {
         println!("Restored memory in {}", lm.db_path().display());
     }
-    let links = lm.get_links(&memory.id)?;
-    CliView::render_inspect(&memory, &links, lm.db_path(), json)
+    CliView::render_inspect(&memory, &links, lm.db_path(), fmt.is_json())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -658,7 +734,7 @@ pub fn handle_clear(
     soft_flag: bool,
     no_backup: bool,
     yes: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -667,7 +743,7 @@ pub fn handle_clear(
     let lm = open_controller(effective_db, global, connection)?;
     let db_path = lm.db_path().to_path_buf();
     if !yes {
-        if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        if !fmt.is_machine() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
             let action = if hard {
                 "permanently delete database"
             } else {
@@ -701,14 +777,24 @@ pub fn handle_clear(
     if hard {
         remove_db_files(&db_path);
     }
-    CliView::render_clear_with_backup(removed, hard, &db_path, backup_path.as_deref(), json)
+    if fmt.is_md() {
+        MdView::render_clear(removed, hard, &db_path, backup_path.as_deref())
+    } else {
+        CliView::render_clear_with_backup(
+            removed,
+            hard,
+            &db_path,
+            backup_path.as_deref(),
+            fmt.is_json(),
+        )
+    }
 }
 
 pub fn handle_backup(
     output: Option<PathBuf>,
     list: bool,
     action: Option<crate::BackupCommand>,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -717,7 +803,11 @@ pub fn handle_backup(
     match action {
         Some(crate::BackupCommand::List) => {
             let entries = lm.list_backups()?;
-            CliView::render_backups_list(&entries, &lm.default_backup_dir(), json)
+            if fmt.is_md() {
+                MdView::render_backups_list(&entries, &lm.default_backup_dir())
+            } else {
+                CliView::render_backups_list(&entries, &lm.default_backup_dir(), fmt.is_json())
+            }
         }
         Some(crate::BackupCommand::Restore {
             file,
@@ -731,36 +821,48 @@ pub fn handle_backup(
             } else {
                 file.context("Provide a backup .zip path or pass --latest")?
             };
-            restore_from_backup_file(&lm, &target, replace, merge, yes, json)
+            restore_from_backup_file(&lm, &target, replace, merge, yes, fmt)
         }
         None => {
             if list {
                 let entries = lm.list_backups()?;
-                CliView::render_backups_list(&entries, &lm.default_backup_dir(), json)
+                if fmt.is_md() {
+                    MdView::render_backups_list(&entries, &lm.default_backup_dir())
+                } else {
+                    CliView::render_backups_list(&entries, &lm.default_backup_dir(), fmt.is_json())
+                }
             } else {
                 let (backup_path, manifest) = lm.backup_vault(output.as_deref())?;
-                CliView::render_bundle_export(&backup_path, &manifest, json)
+                if fmt.is_md() {
+                    MdView::render_bundle_export(&backup_path, &manifest)
+                } else {
+                    CliView::render_bundle_export(&backup_path, &manifest, fmt.is_json())
+                }
             }
         }
     }
 }
 
 pub fn handle_stats(
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
     let stats = lm.stats()?;
-    CliView::render_stats(&stats, lm.db_path(), json)
+    if fmt.is_md() {
+        MdView::render_stats(&stats, lm.db_path())
+    } else {
+        CliView::render_stats(&stats, lm.db_path(), fmt.is_json())
+    }
 }
 
 pub fn handle_entities(
     name: Option<String>,
     val: Option<String>,
     memories: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -796,10 +898,18 @@ pub fn handle_entities(
             total_pages: 1,
             has_more: false,
         };
-        CliView::render_paginated_list(&paginated, lm.db_path(), json)?;
+        if fmt.is_md() {
+            MdView::render_paginated_list(&paginated, lm.db_path(), None)?;
+        } else {
+            CliView::render_paginated_list(&paginated, lm.db_path(), fmt.is_json())?;
+        }
     } else {
         let list = lm.list_entities(parsed_name.as_deref())?;
-        CliView::render_entities(&list, json)?;
+        if fmt.is_md() {
+            MdView::render_entities(&list)?;
+        } else {
+            CliView::render_entities(&list, fmt.is_json())?;
+        }
     }
     Ok(())
 }
@@ -809,14 +919,22 @@ pub fn handle_history(
     limit: usize,
     status: Option<String>,
     clear: bool,
-    json: bool,
+    fmt: OutputFormat,
 ) -> Result<()> {
     if clear {
         let count = HistoryService::clear()?;
-        CliView::render_history_cleared(count, json)?;
+        if fmt.is_md() {
+            MdView::render_history_cleared(count)?;
+        } else {
+            CliView::render_history_cleared(count, fmt.is_json())?;
+        }
     } else {
         let (entries, total) = HistoryService::list(query.as_deref(), status.as_deref(), limit)?;
-        CliView::render_history(&entries, total, &HistoryService::db_path(), json)?;
+        if fmt.is_md() {
+            MdView::render_history(&entries, total, &HistoryService::db_path())?;
+        } else {
+            CliView::render_history(&entries, total, &HistoryService::db_path(), fmt.is_json())?;
+        }
     }
     Ok(())
 }

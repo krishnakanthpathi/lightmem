@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 use colored::*;
-use lightmem::{CliErrorCard, CliView, EntityFilter, PaginatedMemories, RemoteClient};
+use lightmem::{
+    CliErrorCard, CliView, EntityFilter, MdView, OutputFormat, PaginatedMemories, RemoteClient,
+};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use super::context::AlreadyHandledError;
-use crate::{parse_tag_list, BundleCommand, Commands};
+use crate::{parse_tag_list, BundleCommand, Commands, SkillCommand};
 
 fn encode_attachments(files: &[PathBuf]) -> Result<Option<Vec<lightmem::AttachmentPayload>>> {
     if files.is_empty() {
@@ -41,7 +43,7 @@ pub fn handle_remote_command(
     client: &RemoteClient,
     command: &Commands,
     session: Option<&str>,
-    json: bool,
+    fmt: OutputFormat,
 ) -> Result<bool> {
     let clean_session = session
         .map(str::trim)
@@ -96,8 +98,21 @@ pub fn handle_remote_command(
                 attachments: attachment_payloads,
             };
             let response = client.remember_detailed(&req)?;
-            if json {
+            if fmt.is_json() {
                 println!("{}", serde_json::to_string_pretty(&response)?);
+            } else if fmt.is_md() {
+                let warn = if response.warnings.is_empty() {
+                    None
+                } else {
+                    Some(response.warnings.join("; "))
+                };
+                MdView::render_remembered(
+                    &response.memory,
+                    &[],
+                    false,
+                    Path::new(&client.base_url),
+                    warn.as_deref(),
+                )?;
             } else {
                 CliView::render_remembered(&response.memory, Path::new(&client.base_url), false)?;
                 for warning in response.warnings {
@@ -149,11 +164,15 @@ pub fn handle_remote_command(
                     Ok(ans) => ans,
                     Err(err) => {
                         let msg = err.to_string();
-                        CliView::render_llm_or_error(&err, json);
+                        CliView::render_llm_or_error_fmt(&err, fmt);
                         return Err(AlreadyHandledError::new(msg).into());
                     }
                 };
-                CliView::render_answer(&answer, json)?;
+                if fmt.is_md() {
+                    MdView::render_answer(&answer)?;
+                } else {
+                    CliView::render_answer(&answer, fmt.is_json())?;
+                }
                 return Ok(true);
             }
             let req = lightmem::RecallRequest {
@@ -171,8 +190,10 @@ pub fn handle_remote_command(
                 multi_hop: *multi_hop,
             };
             let results = client.recall(&req)?;
-            if json {
+            if fmt.is_json() {
                 println!("{}", serde_json::to_string_pretty(&results)?);
+            } else if fmt.is_md() {
+                MdView::render_recall(query, &results, Path::new(&client.base_url), None)?;
             } else {
                 CliView::render_recall(query, &results, Path::new(&client.base_url), false)?;
             }
@@ -206,11 +227,15 @@ pub fn handle_remote_command(
                 Ok(ans) => ans,
                 Err(err) => {
                     let msg = err.to_string();
-                    CliView::render_llm_or_error(&err, json);
+                    CliView::render_llm_or_error_fmt(&err, fmt);
                     return Err(AlreadyHandledError::new(msg).into());
                 }
             };
-            CliView::render_answer(&result, json)?;
+            if fmt.is_md() {
+                MdView::render_answer(&result)?;
+            } else {
+                CliView::render_answer(&result, fmt.is_json())?;
+            }
             Ok(true)
         }
 
@@ -251,7 +276,15 @@ pub fn handle_remote_command(
                 entity_str.as_deref(),
                 *sort,
             )?;
-            CliView::render_paginated_list(&paginated, Path::new(&client.base_url), json)?;
+            if fmt.is_md() {
+                MdView::render_paginated_list(&paginated, Path::new(&client.base_url), None)?;
+            } else {
+                CliView::render_paginated_list(
+                    &paginated,
+                    Path::new(&client.base_url),
+                    fmt.is_json(),
+                )?;
+            }
             Ok(true)
         }
 
@@ -269,8 +302,8 @@ pub fn handle_remote_command(
             for term in terms {
                 if let Some(record) = client.get(term)? {
                     let links = client.links(&record.id)?;
-                    if json {
-                        inspected.push(serde_json::json!({"memory": record, "links": links}));
+                    if fmt.is_machine() {
+                        inspected.push((record, links));
                     } else {
                         CliView::render_inspect(
                             &record,
@@ -278,16 +311,22 @@ pub fn handle_remote_command(
                             Path::new(&client.base_url),
                             false,
                         )?;
+                        inspected.push((record, links));
                     }
                 }
             }
             if inspected.is_empty() {
-                if json {
+                if fmt.is_json() {
                     if terms.len() > 1 {
                         println!("[]");
                     } else {
                         println!("null");
                     }
+                } else if fmt.is_md() {
+                    eprintln!(
+                        "# Memory Not Found\n\nNo matching memories for: `{}`",
+                        terms.join("`, `")
+                    );
                 } else {
                     eprintln!("Memory not found: {}", terms.join(", "));
                 }
@@ -297,16 +336,27 @@ pub fn handle_remote_command(
                 ))
                 .into());
             }
-            if json {
+            if fmt.is_json() {
+                let json_items: Vec<serde_json::Value> = inspected
+                    .into_iter()
+                    .map(|(memory, links)| serde_json::json!({"memory": memory, "links": links}))
+                    .collect();
                 let value = if terms.len() > 1 {
-                    serde_json::json!(inspected)
+                    serde_json::json!(json_items)
                 } else {
-                    inspected
+                    json_items
                         .into_iter()
                         .next()
                         .unwrap_or(serde_json::Value::Null)
                 };
                 println!("{}", serde_json::to_string_pretty(&value)?);
+            } else if fmt.is_md() {
+                let refs: Vec<(&lightmem::MemoryRecord, &[lightmem::MemoryLink], &[PathBuf])> =
+                    inspected
+                        .iter()
+                        .map(|(rec, links)| (rec, links.as_slice(), [].as_slice()))
+                        .collect();
+                MdView::render_inspect_list(&refs, Path::new(&client.base_url))?;
             }
             Ok(true)
         }
@@ -346,20 +396,36 @@ pub fn handle_remote_command(
             };
             let updated = client.update(&req)?;
             let links = client.links(&updated.id)?;
-            if !json {
+            if !fmt.is_machine() {
                 println!(
                     "\n  {} {}",
                     CliView::emerald_bold("✓"),
                     CliView::emerald_bold("Memory updated in-place")
                 );
             }
-            CliView::render_inspect(&updated, &links, Path::new(&client.base_url), json)?;
+            if fmt.is_md() {
+                MdView::render_inspect_list(
+                    &[(&updated, &links, &[])],
+                    Path::new(&client.base_url),
+                )?;
+            } else {
+                CliView::render_inspect(
+                    &updated,
+                    &links,
+                    Path::new(&client.base_url),
+                    fmt.is_json(),
+                )?;
+            }
             Ok(true)
         }
 
         Commands::Deduplicate => {
             let merged = client.deduplicate()?;
-            CliView::render_dedup(merged, json)?;
+            if fmt.is_md() {
+                MdView::render_dedup(merged)?;
+            } else {
+                CliView::render_dedup(merged, fmt.is_json())?;
+            }
             Ok(true)
         }
 
@@ -375,7 +441,10 @@ pub fn handle_remote_command(
             let filter_tags = parse_tag_list(tag);
             if *all {
                 if !*yes {
-                    if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                    if !fmt.is_machine()
+                        && std::io::stdin().is_terminal()
+                        && std::io::stderr().is_terminal()
+                    {
                         let action = if *hard {
                             "permanently delete"
                         } else {
@@ -397,14 +466,26 @@ pub fn handle_remote_command(
                     }
                 }
                 let deleted = client.forget_all(*hard)?;
-                CliView::render_clear(deleted, *hard, Path::new(&client.base_url), json)?;
+                if fmt.is_md() {
+                    MdView::render_clear(deleted, *hard, Path::new(&client.base_url), None)?;
+                } else {
+                    CliView::render_clear(
+                        deleted,
+                        *hard,
+                        Path::new(&client.base_url),
+                        fmt.is_json(),
+                    )?;
+                }
             } else if category.is_some() || !filter_tags.is_empty() {
                 anyhow::ensure!(
                     ids.is_empty(),
                     "Do not combine positional IDs with --tag or --type filters"
                 );
                 if !*yes {
-                    if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                    if !fmt.is_machine()
+                        && std::io::stdin().is_terminal()
+                        && std::io::stderr().is_terminal()
+                    {
                         let action = if *hard {
                             "permanently delete"
                         } else {
@@ -462,7 +543,7 @@ pub fn handle_remote_command(
                         results.push(target_id.clone());
                     }
                 }
-                if json {
+                if fmt.is_json() {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
@@ -471,6 +552,8 @@ pub fn handle_remote_command(
                             "ids": results,
                         }))?
                     );
+                } else if fmt.is_md() {
+                    MdView::render_delete_batch(&results, *hard)?;
                 } else if results.is_empty() {
                     println!("No matching memories found on remote server.");
                 } else {
@@ -481,7 +564,11 @@ pub fn handle_remote_command(
             } else if ids.len() == 1 {
                 let target_id = &ids[0];
                 let ok = client.forget(Some(target_id), false, *hard)?;
-                CliView::render_forget(target_id, ok, *hard, json)?;
+                if fmt.is_md() {
+                    MdView::render_forget(target_id, ok, *hard)?;
+                } else {
+                    CliView::render_forget(target_id, ok, *hard, fmt.is_json())?;
+                }
                 if !ok {
                     return Err(AlreadyHandledError::new(format!(
                         "Memory '{}' not found",
@@ -491,24 +578,29 @@ pub fn handle_remote_command(
                 }
             } else if ids.len() > 1 {
                 let mut results = Vec::with_capacity(ids.len());
+                let mut deleted_ids = Vec::new();
                 let mut all_ok = true;
                 for target_id in ids {
                     let ok = client.forget(Some(target_id), false, *hard)?;
                     if !ok {
                         all_ok = false;
+                    } else {
+                        deleted_ids.push(target_id.clone());
                     }
-                    if json {
+                    if fmt.is_json() {
                         results.push(serde_json::json!({
                             "id": target_id,
                             "success": ok,
                             "hard_deleted": *hard,
                         }));
-                    } else {
+                    } else if !fmt.is_md() {
                         CliView::render_forget(target_id, ok, *hard, false)?;
                     }
                 }
-                if json {
+                if fmt.is_json() {
                     println!("{}", serde_json::to_string_pretty(&results)?);
+                } else if fmt.is_md() {
+                    MdView::render_delete_batch(&deleted_ids, *hard)?;
                 }
                 if !all_ok {
                     return Err(
@@ -531,7 +623,10 @@ pub fn handle_remote_command(
         } => {
             let effective_hard = *hard && !*soft;
             if !*yes {
-                if !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                if !fmt.is_machine()
+                    && std::io::stdin().is_terminal()
+                    && std::io::stderr().is_terminal()
+                {
                     let action = if effective_hard {
                         "permanently clear"
                     } else {
@@ -553,13 +648,26 @@ pub fn handle_remote_command(
                 }
             }
             let removed = client.clear(!effective_hard)?;
-            CliView::render_clear(removed, effective_hard, Path::new(&client.base_url), json)?;
+            if fmt.is_md() {
+                MdView::render_clear(removed, effective_hard, Path::new(&client.base_url), None)?;
+            } else {
+                CliView::render_clear(
+                    removed,
+                    effective_hard,
+                    Path::new(&client.base_url),
+                    fmt.is_json(),
+                )?;
+            }
             Ok(true)
         }
 
         Commands::Stats => {
             let stats = client.stats()?;
-            CliView::render_stats(&stats, Path::new(&client.base_url), json)?;
+            if fmt.is_md() {
+                MdView::render_stats(&stats, Path::new(&client.base_url))?;
+            } else {
+                CliView::render_stats(&stats, Path::new(&client.base_url), fmt.is_json())?;
+            }
             Ok(true)
         }
 
@@ -570,13 +678,22 @@ pub fn handle_remote_command(
             weight,
         } => {
             let link = client.link(source, target, Some(relation), Some(*weight))?;
-            CliView::render_link(
-                &link.source_id,
-                &link.target_id,
-                &link.relation,
-                link.weight,
-                json,
-            )?;
+            if fmt.is_md() {
+                MdView::render_link(
+                    &link.source_id,
+                    &link.target_id,
+                    &link.relation,
+                    link.weight,
+                )?;
+            } else {
+                CliView::render_link(
+                    &link.source_id,
+                    &link.target_id,
+                    &link.relation,
+                    link.weight,
+                    fmt.is_json(),
+                )?;
+            }
             Ok(true)
         }
 
@@ -586,19 +703,37 @@ pub fn handle_remote_command(
             relation,
         } => {
             let unlinked = client.unlink(source, target, relation.as_deref())?;
-            CliView::render_unlink(source, target, relation.as_deref(), unlinked, json)?;
+            if fmt.is_md() {
+                MdView::render_unlink(source, target, relation.as_deref(), unlinked)?;
+            } else {
+                CliView::render_unlink(
+                    source,
+                    target,
+                    relation.as_deref(),
+                    unlinked,
+                    fmt.is_json(),
+                )?;
+            }
             Ok(true)
         }
 
         Commands::Links { id } => {
             let links = client.links(id)?;
-            CliView::render_links_list(id, &links, json)?;
+            if fmt.is_md() {
+                MdView::render_links_list(id, &links)?;
+            } else {
+                CliView::render_links_list(id, &links, fmt.is_json())?;
+            }
             Ok(true)
         }
 
         Commands::Tags { query } => {
             let tags = client.tags(Some(query.as_str()))?;
-            CliView::render_tags(&tags, json)?;
+            if fmt.is_md() {
+                MdView::render_tags(&tags)?;
+            } else {
+                CliView::render_tags(&tags, fmt.is_json())?;
+            }
             Ok(true)
         }
 
@@ -637,29 +772,53 @@ pub fn handle_remote_command(
                     total_pages: 1,
                     has_more: false,
                 };
-                CliView::render_paginated_list(&paginated, Path::new(&client.base_url), json)?;
+                if fmt.is_md() {
+                    MdView::render_paginated_list(&paginated, Path::new(&client.base_url), None)?;
+                } else {
+                    CliView::render_paginated_list(
+                        &paginated,
+                        Path::new(&client.base_url),
+                        fmt.is_json(),
+                    )?;
+                }
             } else {
                 let list = client.entities(parsed_name.as_deref())?;
-                CliView::render_entities(&list, json)?;
+                if fmt.is_md() {
+                    MdView::render_entities(&list)?;
+                } else {
+                    CliView::render_entities(&list, fmt.is_json())?;
+                }
             }
             Ok(true)
         }
 
         Commands::Related { id, hops } => {
             let results = client.related(id, *hops)?;
-            CliView::render_related(id, &results, json)?;
+            if fmt.is_md() {
+                MdView::render_related(id, &results)?;
+            } else {
+                CliView::render_related(id, &results, fmt.is_json())?;
+            }
             Ok(true)
         }
 
         Commands::Graph { focus, hops } => {
             let snapshot = client.graph(focus.as_deref(), Some(*hops))?;
-            CliView::render_graph(&snapshot, json)?;
+            if fmt.is_md() {
+                MdView::render_graph(&snapshot)?;
+            } else {
+                CliView::render_graph(&snapshot, fmt.is_json())?;
+            }
             Ok(true)
         }
 
         Commands::Autolink { min_similarity } => {
             let (new_links, nodes, edges) = client.autolink(Some(*min_similarity))?;
-            CliView::render_autolink(new_links, nodes, edges, json)?;
+            if fmt.is_md() {
+                MdView::render_autolink(new_links, nodes, edges)?;
+            } else {
+                CliView::render_autolink(new_links, nodes, edges, fmt.is_json())?;
+            }
             Ok(true)
         }
 
@@ -669,7 +828,16 @@ pub fn handle_remote_command(
             min_similarity,
         } => {
             let conflicts = client.conflicts(*yes, *min_similarity, reranker.as_deref())?;
-            CliView::render_conflicts(&conflicts, *yes, Path::new(&client.base_url), json)?;
+            if fmt.is_md() {
+                MdView::render_conflicts(&conflicts, *yes, Path::new(&client.base_url))?;
+            } else {
+                CliView::render_conflicts(
+                    &conflicts,
+                    *yes,
+                    Path::new(&client.base_url),
+                    fmt.is_json(),
+                )?;
+            }
             Ok(true)
         }
 
@@ -720,14 +888,18 @@ pub fn handle_remote_command(
             };
             let (candidates, saved) = client.observe(&req)?;
             if should_save {
-                if json {
+                if fmt.is_json() {
                     println!("{}", serde_json::to_string_pretty(&saved)?);
+                } else if fmt.is_md() {
+                    MdView::render_saved_observed(&saved, Path::new(&client.base_url))?;
                 } else {
                     CliView::render_observed_candidates(&candidates, false, false)?;
                     CliView::render_observed_summary(saved.len(), 0, false, false)?;
                 }
+            } else if fmt.is_md() {
+                MdView::render_observed_candidates(&candidates, true)?;
             } else {
-                CliView::render_observed_candidates(&candidates, true, json)?;
+                CliView::render_observed_candidates(&candidates, true, fmt.is_json())?;
             }
             Ok(true)
         }
@@ -744,8 +916,10 @@ pub fn handle_remote_command(
                 "total_memories": stats_res.as_ref().map(|s| s.total_memories).unwrap_or(0),
                 "active_memories": stats_res.as_ref().map(|s| s.active_memories).unwrap_or(0),
             });
-            if json {
+            if fmt.is_json() {
                 println!("{}", serde_json::to_string_pretty(&info)?);
+            } else if fmt.is_md() {
+                MdView::render_context(&info)?;
             } else {
                 println!();
                 println!(
@@ -804,6 +978,104 @@ pub fn handle_remote_command(
             Ok(true)
         }
 
+        Commands::Skill { action } => {
+            match action {
+                SkillCommand::Search {
+                    query,
+                    limit,
+                    min_similarity,
+                    full,
+                } => {
+                    let hits = client.skills_search(&lightmem::SkillSearchRequest {
+                        query: query.clone(),
+                        limit: *limit,
+                        min_similarity: *min_similarity,
+                        include_body: *full,
+                    })?;
+                    if fmt.is_md() {
+                        MdView::render_skill_search(&hits, query, *full)?;
+                    } else {
+                        CliView::render_skill_search(&hits, query, *full, fmt.is_json())?;
+                    }
+                }
+                SkillCommand::List => {
+                    let list = client.skills_list()?;
+                    if fmt.is_md() {
+                        MdView::render_skill_list(&list.skills, &list.meta)?;
+                    } else {
+                        CliView::render_skill_list(&list.skills, &list.meta, fmt.is_json())?;
+                    }
+                }
+                SkillCommand::Get { name, file } => {
+                    let res = client.skills_get(name, file.as_deref())?;
+                    if fmt.is_md() {
+                        MdView::render_skill_get(
+                            &res.skill,
+                            &res.content,
+                            &res.extra_files,
+                            file.as_deref(),
+                        )?;
+                    } else {
+                        CliView::render_skill_get(
+                            &res.skill,
+                            &res.content,
+                            &res.extra_files,
+                            file.as_deref(),
+                            fmt.is_json(),
+                        )?;
+                    }
+                }
+                SkillCommand::Add {
+                    path,
+                    name,
+                    link,
+                    skip_files,
+                } => {
+                    let (rec, extractor, db) = client.skills_add(&lightmem::SkillAddRequest {
+                        path: path.display().to_string(),
+                        name: name.clone(),
+                        symlink: *link,
+                        skip_files: *skip_files,
+                    })?;
+                    if fmt.is_md() {
+                        MdView::render_skill_added(&rec, &extractor, Path::new(&db))?;
+                    } else {
+                        CliView::render_skill_added(
+                            &rec,
+                            &extractor,
+                            Path::new(&db),
+                            fmt.is_json(),
+                        )?;
+                    }
+                }
+                SkillCommand::Sync { skip_files } => {
+                    let report = client.skills_sync(*skip_files)?;
+                    if fmt.is_md() {
+                        MdView::render_skill_sync(&report)?;
+                    } else {
+                        CliView::render_skill_sync(&report, fmt.is_json())?;
+                    }
+                }
+                SkillCommand::Remove { name, purge_files } => {
+                    let removed = client.skills_remove(name, *purge_files)?;
+                    if fmt.is_md() {
+                        MdView::render_skill_removed(name, removed, *purge_files)?;
+                    } else {
+                        CliView::render_skill_removed(name, removed, *purge_files, fmt.is_json())?;
+                    }
+                }
+                SkillCommand::Reindex { skip_files } => {
+                    let (count, extractor) = client.skills_reindex(*skip_files)?;
+                    if fmt.is_md() {
+                        MdView::render_skill_reindexed(count, &extractor)?;
+                    } else {
+                        CliView::render_skill_reindexed(count, &extractor, fmt.is_json())?;
+                    }
+                }
+            }
+            Ok(true)
+        }
+
         Commands::Config { .. }
         | Commands::Model { .. }
         | Commands::Setup { .. }
@@ -842,7 +1114,7 @@ pub fn handle_remote_command(
             let reason_msg = format!(
                 "This command ('{cmd_name}') is not supported in remote mode. No local vault was opened."
             );
-            if json {
+            if fmt.is_json() {
                 eprintln!(
                     "{}",
                     serde_json::json!({
@@ -854,6 +1126,22 @@ pub fn handle_remote_command(
                         "hint": "Use --db PATH to explicitly select a local vault, or switch to local mode with 'lmem local'."
                     })
                 );
+            } else if fmt.is_md() {
+                MdView::render_error(&CliErrorCard {
+                    title: "Command Not Supported in Remote Mode",
+                    reason: &reason_msg,
+                    details: &[
+                        ("Command", cmd_name),
+                        ("Active Mode", &format!("Remote ({})", client.base_url)),
+                    ],
+                    suggestions: &[
+                        ("Switch to local:", "lmem local"),
+                        (
+                            "Explicit local vault:",
+                            &format!("lmem --db ~/.lightmem/memories.db {cmd_name}"),
+                        ),
+                    ],
+                });
             } else {
                 CliView::render_error(
                     &CliErrorCard {

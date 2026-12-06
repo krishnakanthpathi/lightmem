@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.14.1
+
+### Highlights
+- **Markdown LLM Output (`--md`)**: Added a global `--md` output flag across `lmem` subcommands that prints clean, token-efficient Markdown organized into clear Memories, Links, and Structure sections without ANSI escape codes or JSON wrapper overhead.
+- **Keyword-Based Agent Skills (`lmem skill`)**: Removed vector embedding and chunk tables (`skill_vectors`) from `skills.db` in favor of Answer LLM keyword extraction (with automatic local keyword fallback when offline) paired with SQLite FTS5 matching, plus automatic schema upgrade from `0.14.0` `skills.db` files.
+- **Simplified `SKILL.md`**: Rewrote `SKILL.md` in plain, compact English using `--md` commands throughout.
+
+## 0.14.0
+
+### Highlights
+- **LightMem Skills Engine (`~/.lightmem/skills/` & `skills.db`)**: Added dedicated skill folder ingestion, chunked indexing, and prompt-based retrieval via `lmem skill` (`add`, `sync`, `search`, `get`, `list`, `remove`, `reindex`), isolated from `memories.db` in `~/.lightmem/skills.db` with FTS5 BM25 + vector cosine hybrid search, skill-level grouping, and a configurable `--min-similarity` cosine gate.
+- **Dynamic Model-Aware Token Chunking**: Added `EmbeddingChunkSpec` on `EmbeddingProvider` (`chunk_spec()`, `count_tokens()`, `split_text_chunks()`) that dynamically inspects local ONNX model metadata (`tokenizer_config.json`, `config.json`, `tokenizer.json`) and Ollama `/api/show` context lengths to size chunks and overlap safely for each embedding model without truncation.
+- **EmbeddingGemma Config Fix**: Fixed `LightMemConfig::try_load()` so `embeddinggemma` (and other `*embed*` model names) are not misclassified as chat models under `is_chat` when `backend == "onnx"`.
+- **Rust SDK, HTTP API & MCP Parity**: Exported `SkillController`, `SkillRepository`, and `LightMem::open_skills()` / `shared_embedder()` in `lightmem` for sharing one embedding model across memories and skills in Rust apps; added `/v1/skills/*` HTTP routes in `serve_api` + `RemoteClient` and `skill_search`, `skill_read`, `skill_list`, `skill_add`, `skill_sync`, `skill_remove` MCP tools.
+- **CLI Alias Cleanup**: Moved `"skill"` and `"skills"` off `lmem connect` (keeping `"agent"`) to power the new `lmem skill` / `lmem skills` subcommand.
+
 ## 0.13.1
 
 ### Fixes

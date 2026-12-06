@@ -1,5 +1,8 @@
 use anyhow::Result;
-use lightmem::{CliView, EntityFilter, ExportFilter, MemoryStatus, MemoryType, ResolvedConnection};
+use lightmem::{
+    CliView, EntityFilter, ExportFilter, MdView, MemoryStatus, MemoryType, OutputFormat,
+    ResolvedConnection,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -20,15 +23,15 @@ pub fn handle_export(
     entity: Option<EntityFilter>,
     session: Option<&str>,
     output_json: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
-    let fmt = format.unwrap_or_else(|| "json".to_string());
+    let export_fmt = format.unwrap_or_else(|| "json".to_string());
     let is_bundle = bundle
-        || fmt == "bundle"
+        || export_fmt == "bundle"
         || output
             .as_ref()
             .and_then(|p| p.extension())
@@ -36,7 +39,7 @@ pub fn handle_export(
             .map(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("lmbundle"))
             .unwrap_or(false);
 
-    let is_okf = okf || fmt == "okf";
+    let is_okf = okf || export_fmt == "okf";
     let filter = ExportFilter {
         category,
         status,
@@ -49,17 +52,30 @@ pub fn handle_export(
         "Filters (--type, --tag, --status, --session, --entity) are only supported for --format json and --format okf, not full vault .zip bundles."
     );
 
+    let eff_fmt = if output_json { OutputFormat::Json } else { fmt };
     if is_bundle {
         let exported_path = lm.export_bundle(output.as_deref())?;
         let manifest = lm.inspect_bundle(&exported_path)?;
-        CliView::render_bundle_export(&exported_path, &manifest, output_json || json)?;
+        if eff_fmt.is_md() {
+            MdView::render_bundle_export(&exported_path, &manifest)?;
+        } else {
+            CliView::render_bundle_export(&exported_path, &manifest, eff_fmt.is_json())?;
+        }
     } else if is_okf {
         let exported_path = lm.export_okf_filtered(output.as_deref(), &filter)?;
-        CliView::render_export(&exported_path, false, output_json || json)?;
+        if eff_fmt.is_md() {
+            MdView::render_export(&exported_path, false)?;
+        } else {
+            CliView::render_export(&exported_path, false, eff_fmt.is_json())?;
+        }
     } else {
         let target = output.unwrap_or_else(|| PathBuf::from("lightmem-backup.json"));
         let exported_path = lm.export_json_filtered(&target, &filter)?;
-        CliView::render_export(&exported_path, true, output_json || json)?;
+        if eff_fmt.is_md() {
+            MdView::render_export(&exported_path, true)?;
+        } else {
+            CliView::render_export(&exported_path, true, eff_fmt.is_json())?;
+        }
     }
     Ok(())
 }
@@ -69,7 +85,7 @@ pub fn handle_import(
     enrich: bool,
     replace: bool,
     merge: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -86,24 +102,32 @@ pub fn handle_import(
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
     if ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("lmbundle") {
         let res = lm.import_bundle(&file, replace, merge)?;
-        CliView::render_bundle_import(&res, json)?;
+        if fmt.is_md() {
+            MdView::render_bundle_import(&res)?;
+        } else {
+            CliView::render_bundle_import(&res, fmt.is_json())?;
+        }
     } else {
         anyhow::ensure!(
             !merge,
             "--merge is only supported for .zip / .lmbundle transfer bundles; JSON/OKF imports already merge into the active vault (use --replace to overwrite matching IDs)."
         );
-        if !migrate_embeddings(&lm, false, json, false)? {
+        if !migrate_embeddings(&lm, false, fmt.is_machine(), false)? {
             return Ok(());
         }
         let count = lm.import_file_with_options(&file, enrich, replace)?;
-        CliView::render_import(count, &file, json)?;
+        if fmt.is_md() {
+            MdView::render_import(count, &file)?;
+        } else {
+            CliView::render_import(count, &file, fmt.is_json())?;
+        }
     }
     Ok(())
 }
 
 pub fn handle_bundle(
     action: BundleCommand,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -113,10 +137,11 @@ pub fn handle_bundle(
             output,
             json: cmd_json,
         } => {
-            let is_json = json || cmd_json;
+            let eff_fmt = if cmd_json { OutputFormat::Json } else { fmt };
+            let is_machine = eff_fmt.is_machine();
             let lm = open_controller(effective_db, global, connection)?;
             let mut progress_bar = terminal::TerminalProgress::new("Packaging", 0);
-            if !is_json {
+            if !is_machine {
                 eprintln!();
                 eprintln!(
                     "  {} {}",
@@ -151,7 +176,7 @@ pub fn handle_bundle(
             }
 
             let exported_path = lm.export_bundle_with_progress(output.as_deref(), |prog| {
-                if is_json {
+                if is_machine {
                     return;
                 }
                 match prog {
@@ -191,10 +216,14 @@ pub fn handle_bundle(
             })?;
 
             let manifest = lm.inspect_bundle(&exported_path)?;
-            if !is_json {
+            if !is_machine {
                 eprintln!();
             }
-            CliView::render_bundle_export(&exported_path, &manifest, is_json)?;
+            if eff_fmt.is_md() {
+                MdView::render_bundle_export(&exported_path, &manifest)?;
+            } else {
+                CliView::render_bundle_export(&exported_path, &manifest, eff_fmt.is_json())?;
+            }
         }
         BundleCommand::Import {
             file,
@@ -202,10 +231,11 @@ pub fn handle_bundle(
             merge,
             json: cmd_json,
         } => {
-            let is_json = json || cmd_json;
+            let eff_fmt = if cmd_json { OutputFormat::Json } else { fmt };
+            let is_machine = eff_fmt.is_machine();
             let lm = open_controller(effective_db, global, connection)?;
             let mut progress_bar = terminal::TerminalProgress::new("Extracting", 0);
-            if !is_json {
+            if !is_machine {
                 eprintln!();
                 eprintln!(
                     "  {} {}",
@@ -244,7 +274,7 @@ pub fn handle_bundle(
             }
 
             let res = lm.import_bundle_with_progress(&file, replace, merge, |prog| {
-                if is_json {
+                if is_machine {
                     return;
                 }
                 match prog {
@@ -283,17 +313,26 @@ pub fn handle_bundle(
                 }
             })?;
 
-            if !is_json {
+            if !is_machine {
                 eprintln!();
             }
-            CliView::render_bundle_import(&res, is_json)?;
+            if eff_fmt.is_md() {
+                MdView::render_bundle_import(&res)?;
+            } else {
+                CliView::render_bundle_import(&res, eff_fmt.is_json())?;
+            }
         }
         BundleCommand::Info {
             file,
             json: cmd_json,
         } => {
+            let eff_fmt = if cmd_json { OutputFormat::Json } else { fmt };
             let manifest = lightmem::services::bundle::BundleService::inspect_bundle(&file)?;
-            CliView::render_bundle_info(&manifest, &file, json || cmd_json)?;
+            if eff_fmt.is_md() {
+                MdView::render_bundle_info(&manifest, &file)?;
+            } else {
+                CliView::render_bundle_info(&manifest, &file, eff_fmt.is_json())?;
+            }
         }
     }
     Ok(())

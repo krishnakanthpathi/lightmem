@@ -38,6 +38,7 @@ LightMem combines **SQLite WAL + FTS5 BM25** with **lazy-initialized ONNX vector
 - **Sub-Millisecond Search**: Hybrid lexical (FTS5 BM25) + semantic vector cosine reciprocal rank fusion (RRF).
 - **Neural Extractive QA**: Extracts exact fact spans directly from memory without filling LLM context windows.
 - **Multimodal BLOB Storage**: Stores diagrams, photos, audio clips, and 4K videos in an isolated `0600` SQLite BLOB vault with instant path materialization (`--path`) and direct viewing (`--open`).
+- **Markdown LLM Output (`--md`)**: Structured `# Memories`, `## Links`, and `## Structure` output designed for LLM context windows without JSON token overhead (`--json` remains available for scripts).
 - **Graph Multi-Hop Traversal**: Connect memories with Obsidian-style `[[wikilinks]]` or explicit weighted edges.
 - **Nearest-Neighbor Conflict Merging**: Automatically identifies overlapping or contradictory memories via vector similarity and token overlap.
 - **Single-File Bundles**: Export and restore complete memory vaults (database + full embeddings + all attached physical files) in a single compressed `.zip` bundle.
@@ -336,18 +337,40 @@ lmem history --clear
 
 ---
 
+## Agent Skills Engine (`lmem skill`)
+
+Store skill folders under `~/.lightmem/skills/` and retrieve matching skills from `~/.lightmem/skills.db` using Answer LLM keyword extraction (with automatic local fallback when offline) plus SQLite FTS5 matching — no vector embeddings required for skills:
+
+```bash
+# Add a skill folder (copies into ~/.lightmem/skills/ and extracts keywords)
+lmem skill add ./my-skill
+lmem skill add ./my-skill --link         # Symlink instead of copying
+lmem skill sync                          # Incrementally index added, changed, or deleted skills
+
+# Retrieve only matching skills for a prompt in clean Markdown
+lmem skill search "deploy postgres backup" -l 3 --full --md
+lmem skill get my-skill --md             # Read SKILL.md
+lmem skill get my-skill -f scripts/run.py
+lmem skill list --md                     # View indexed skills & extracted keywords
+lmem skill remove my-skill --purge-files
+lmem skill reindex                       # Re-extract keywords after switching answer models
+```
+
+---
+
 ## 🔌 Model Context Protocol (MCP) Server
 
 LightMem natively implements the **Model Context Protocol (MCP)** (JSON-RPC 2.0 stdio) for direct integration into AI agent environments:
 
 ### Automatic One-Click Configuration
 ```bash
-lmem connect --mcp          # Configures Claude Desktop, Cursor, and Antigravity
-lmem connect claude --mcp   # Configure Claude Desktop only
-lmem connect cursor --mcp   # Configure Cursor only
+lmem connect --mcp              # Configures Claude Desktop, Cursor, and Antigravity
+lmem connect antigravity --mcp  # Configure Antigravity only
+lmem connect claude --mcp       # Configure Claude Desktop only
+lmem connect cursor --mcp       # Configure Cursor only
 ```
 
-### Manual Configuration (`claude_desktop_config.json` / `.cursor/mcp.json`)
+### Manual Configuration (`~/.gemini/config/mcp_config.json` / `claude_desktop_config.json` / `.cursor/mcp.json`)
 ```json
 {
   "mcpServers": {
@@ -391,6 +414,12 @@ lmem connect cursor --mcp   # Configure Cursor only
 | `history` | Inspect recent CLI command execution history. |
 | `config` | View or adjust active settings, models, entity extraction, and presets. |
 | `stats` | Inspect total memory count, vector distribution, and vault disk footprint. |
+| `skill_search` | Match user prompts against indexed skill folders (`~/.lightmem/skills.db`). |
+| `skill_read` | Read a skill's `SKILL.md` or an extra script/doc file inside the skill folder. |
+| `skill_list` | List indexed skills and extracted keyword metadata. |
+| `skill_add` | Add and index a skill folder into `~/.lightmem/skills/`. |
+| `skill_sync` | Incrementally sync added, modified, or deleted skill folders. |
+| `skill_remove` | Remove a skill from `skills.db` (and optionally purge its folder). |
 
 ---
 

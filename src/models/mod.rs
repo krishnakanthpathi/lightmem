@@ -6,6 +6,7 @@ pub use identity::{
 pub mod config;
 pub mod link;
 pub mod memory;
+pub mod skill;
 pub mod stats;
 
 pub use config::LightMemConfig;
@@ -17,6 +18,9 @@ pub use memory::{
     parse_mp4_dimensions_and_duration, parse_ttl_duration, AttachmentInput, AttachmentMetadata,
     EntityFilter, EntityRecord, EntitySummary, ListSort, MemoryConflict, MemoryRecord,
     MemoryStatus, MemoryType, PaginatedMemories, ScoredMemory, DEFAULT_CONFLICT_SIMILARITY,
+};
+pub use skill::{
+    SkillAddOptions, SkillChunkRecord, SkillIndexMeta, SkillRecord, SkillSearchHit, SkillSyncReport,
 };
 pub use stats::StorageStats;
 

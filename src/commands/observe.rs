@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use colored::*;
-use lightmem::{CliView, MemoryType, ResolvedConnection};
+use lightmem::{CliView, MdView, MemoryType, OutputFormat, ResolvedConnection};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -18,13 +18,13 @@ pub fn handle_observe(
     confidence: f32,
     reranker: Option<String>,
     session: Option<&str>,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller_with_session(effective_db, global, connection, session)?;
-    if !dry_run && !migrate_embeddings(&lm, false, json, false)? {
+    if !dry_run && !migrate_embeddings(&lm, false, fmt.is_machine(), false)? {
         return Ok(());
     }
 
@@ -67,19 +67,29 @@ pub fn handle_observe(
     )?;
 
     if candidates.is_empty() {
-        CliView::render_observed_candidates(&[], dry_run, json)?;
+        if fmt.is_md() {
+            MdView::render_observed_candidates(&[], dry_run)?;
+        } else {
+            CliView::render_observed_candidates(&[], dry_run, fmt.is_json())?;
+        }
         return Ok(());
     }
 
     if dry_run {
-        CliView::render_observed_candidates(&candidates, true, json)?;
+        if fmt.is_md() {
+            MdView::render_observed_candidates(&candidates, true)?;
+        } else {
+            CliView::render_observed_candidates(&candidates, true, fmt.is_json())?;
+        }
         return Ok(());
     }
 
     if yes {
         let saved_records = lm.save_observed_candidates(&candidates)?;
-        if json {
+        if fmt.is_json() {
             println!("{}", serde_json::to_string_pretty(&saved_records)?);
+        } else if fmt.is_md() {
+            MdView::render_saved_observed(&saved_records, lm.db_path())?;
         } else {
             CliView::render_observed_candidates(&candidates, false, false)?;
             CliView::render_observed_summary(saved_records.len(), 0, false, false)?;
@@ -87,8 +97,12 @@ pub fn handle_observe(
         return Ok(());
     }
 
-    if json || !io::stdin().is_terminal() {
-        CliView::render_observed_candidates(&candidates, true, json)?;
+    if fmt.is_machine() || !io::stdin().is_terminal() {
+        if fmt.is_md() {
+            MdView::render_observed_candidates(&candidates, true)?;
+        } else {
+            CliView::render_observed_candidates(&candidates, true, fmt.is_json())?;
+        }
         return Ok(());
     }
 

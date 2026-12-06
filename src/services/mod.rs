@@ -13,11 +13,13 @@ pub mod observer;
 pub mod remote_client;
 pub mod reranker;
 pub mod search;
+pub mod skills;
 
 pub use api_server::{
     serve_api, AnswerRequest, AttachmentPayload, AutolinkRequest, ClearPayload, ConflictsRequest,
     ForgetPayload, LinkRequest, ObserveRequest, RecallRequest, RememberRequest, ServerOptions,
-    UnlinkRequest, UpdateRequest,
+    SkillAddRequest, SkillGetResponse, SkillListResponse, SkillReindexRequest, SkillRemoveRequest,
+    SkillSearchRequest, SkillSyncRequest, UnlinkRequest, UpdateRequest,
 };
 pub use bundle::{
     BundleAttachmentEntry, BundleImportResult, BundleManifest, BundleProgress, BundleService,
@@ -28,8 +30,8 @@ pub use connect::{ConnectResult, ConnectService, PlatformInfo};
 pub use mcp::McpServer;
 
 pub use embeddings::{
-    cosine_similarity, EmbeddingProvider, HashEmbeddingProvider, MultimodalInput,
-    OllamaEmbeddingProvider, OnnxEmbeddingProvider,
+    cosine_similarity, EmbeddingChunkSpec, EmbeddingProvider, HashEmbeddingProvider,
+    MultimodalInput, OllamaEmbeddingProvider, OnnxEmbeddingProvider,
 };
 pub use exporter::{ExportFilter, Exporter};
 pub use graph_view::render_terminal;
@@ -44,3 +46,7 @@ pub use reranker::{
     Top1Reranker,
 };
 pub use search::HybridSearchEngine;
+pub use skills::{
+    collect_skill_extra_files, parse_skill_markdown, prepare_skill_from_dir,
+    ParsedSkillFrontmatter, PreparedSkill, SkillProgress,
+};

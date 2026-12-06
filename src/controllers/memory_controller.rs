@@ -35,6 +35,37 @@ pub struct LightMem {
 
 pub type MemoryController = LightMem;
 
+pub fn build_embedding_provider(config: &LightMemConfig) -> Result<Arc<dyn EmbeddingProvider>> {
+    anyhow::ensure!(
+        !LightMemConfig::offline_requested()
+            || config.backend == "onnx"
+            || config.backend == "hash",
+        "Offline mode blocks remote embedding backend '{}'. Use a cached ONNX model or hash backend.",
+        config.backend
+    );
+
+    let created: Arc<dyn EmbeddingProvider> = match config.backend.as_str() {
+        "onnx" => {
+            let model_str = config.onnx_model.as_deref().unwrap_or("bge-small");
+            let path = std::path::Path::new(model_str);
+            if path.is_dir() {
+                Arc::new(OnnxEmbeddingProvider::new_custom_dir(path)?)
+            } else {
+                Arc::new(OnnxEmbeddingProvider::new(Some(model_str))?)
+            }
+        }
+        "ollama" => Arc::new(OllamaEmbeddingProvider::with_api_key(
+            config.effective_embedding_url(),
+            config.embedding_model.clone(),
+            config.effective_embedding_api_key(),
+        )),
+        "hash" => Arc::new(HashEmbeddingProvider),
+        other => anyhow::bail!("Unknown embedding backend: {}", other),
+    };
+
+    Ok(created)
+}
+
 impl LightMem {
     /// Open the active database based on configuration (local project or global)
     pub fn open_default(force_global: bool) -> Result<Self> {
@@ -113,27 +144,33 @@ impl LightMem {
             return Ok(emb.clone());
         }
 
-        let created: Arc<dyn EmbeddingProvider> = match self.config.backend.as_str() {
-            "onnx" => {
-                let model_str = self.config.onnx_model.as_deref().unwrap_or("bge-small");
-                let path = std::path::Path::new(model_str);
-                if path.is_dir() {
-                    Arc::new(OnnxEmbeddingProvider::new_custom_dir(path)?)
-                } else {
-                    Arc::new(OnnxEmbeddingProvider::new(Some(model_str))?)
-                }
-            }
-            "ollama" => Arc::new(OllamaEmbeddingProvider::with_api_key(
-                self.config.effective_embedding_url(),
-                self.config.embedding_model.clone(),
-                self.config.effective_embedding_api_key(),
-            )),
-            "hash" => Arc::new(HashEmbeddingProvider),
-            other => anyhow::bail!("Unknown embedding backend: {}", other),
-        };
-
+        let created = build_embedding_provider(&self.config)?;
         *lock = Some(created.clone());
         Ok(created)
+    }
+
+    /// Return the shared embedding provider so callers (or `SkillController`) can reuse one model instance.
+    pub fn shared_embedder(&self) -> Result<Arc<dyn EmbeddingProvider>> {
+        self.embedder()
+    }
+
+    /// Open skills storage (`~/.lightmem/skills.db` + `~/.lightmem/skills/`, or alongside custom `db_path`).
+    pub fn open_skills(&self) -> Result<crate::controllers::SkillController> {
+        let global_db = LightMemConfig::global_db_path();
+        let (skills_db, skills_dir) = if self.db_path() == global_db {
+            (
+                LightMemConfig::skills_db_path(),
+                LightMemConfig::skills_dir(),
+            )
+        } else {
+            let parent = self
+                .db_path()
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            (parent.join("skills.db"), parent.join("skills"))
+        };
+        crate::controllers::SkillController::open_at(&skills_db, &skills_dir, self.config.clone())
     }
 
     pub fn embedding_migration_needed(&self) -> Result<bool> {

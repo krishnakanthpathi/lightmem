@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use colored::*;
-use lightmem::{CliView, LightMem, LightMemConfig, ResolvedConnection};
+use lightmem::{CliView, LightMem, LightMemConfig, OutputFormat, ResolvedConnection};
 use std::path::{Path, PathBuf};
 
 pub fn open_controller(
@@ -69,14 +69,14 @@ pub fn remove_db_files(db_path: &Path) {
 pub fn handle_remote_network_error(
     remote_url: &str,
     err: &anyhow::Error,
-    json: bool,
+    fmt: OutputFormat,
 ) -> anyhow::Error {
     let err_str = format!("{err:#}");
     let is_auth = err_str.contains("401")
         || err_str.contains("Unauthorized")
         || err_str.contains("Authentication failed");
 
-    if json {
+    if fmt.is_json() {
         let payload = if is_auth {
             serde_json::json!({
                 "status": "error",
@@ -96,6 +96,19 @@ pub fn handle_remote_network_error(
             })
         };
         eprintln!("{payload}");
+        return AlreadyHandledError::new(err_str).into();
+    }
+
+    if fmt.is_md() {
+        if is_auth {
+            eprintln!(
+                "# Error: Authentication Failed (401)\n\n- **Remote:** `{remote_url}`\n- **Hint:** Run `lmem remote {remote_url} --api-key <KEY>` or `lmem local`."
+            );
+        } else {
+            eprintln!(
+                "# Error: Cannot Connect to Remote\n\n- **Remote:** `{remote_url}`\n- **Details:** {err_str}\n- **Hint:** Run `lmem serve -d` or `lmem local`."
+            );
+        }
         return AlreadyHandledError::new(err_str).into();
     }
 

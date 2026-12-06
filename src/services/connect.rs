@@ -110,20 +110,20 @@ This harness is bound to the following identity and default scope:
 Use the command prefix below for every memory operation. It selects the registry and connection regardless of the current working directory. Do not combine it with `--db`, `LIGHTMEM_DB`, `-g`, or `--global`.
 
 ```bash
-{prefix}context --json
-{prefix}recall "relevant project decisions" --json
-{prefix}remember "Decision: use SQLite WAL" -t decision --json
-{prefix}remember "A verified finding" -t learning --confidence 0.95 --provenance validated --json
-{prefix}remember "Current checkpoint" -t context --ttl 24h --json
-{prefix}remember "Architecture diagram" -f ./diagram.png --json
-{prefix}list -t decision --json
-{prefix}inspect <memory-id> --json
-{prefix}answer "What database did we choose?" --json
-{prefix}observe transcript.txt --dry-run --json
-{prefix}link <source-id> <target-id> -r depends_on --json
-{prefix}related <memory-id> --hops 2 --json
-{prefix}graph --json
-{prefix}stats --json
+{prefix}context --md
+{prefix}recall "relevant project decisions" --md
+{prefix}remember "Decision: use SQLite WAL" -t decision --md
+{prefix}remember "A verified finding" -t learning --confidence 0.95 --provenance validated --md
+{prefix}remember "Current checkpoint" -t context --ttl 24h --md
+{prefix}remember "Architecture diagram" -f ./diagram.png --md
+{prefix}list -t decision --md
+{prefix}inspect <memory-id> --md
+{prefix}answer "What database did we choose?" --md
+{prefix}observe transcript.txt --dry-run --md
+{prefix}link <source-id> <target-id> -r depends_on --md
+{prefix}related <memory-id> --hops 2 --md
+{prefix}graph --md
+{prefix}stats --md
 ```
 
 Before working, recall relevant decisions, instructions, and context. Save atomic verified facts, decisions, preferences, and useful handoff notes with `remember`. `observe` extracts candidates from supplied text; installation does not automatically record conversations. Pass `--session <current-session-id>` when the harness provides one, and use a new ID for a new conversation.

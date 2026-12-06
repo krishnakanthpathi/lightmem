@@ -1,6 +1,34 @@
 use anyhow::{Context, Result};
 use colored::*;
-use lightmem::{CliView, LightMem, LightMemConfig, ResolvedConnection};
+use lightmem::{CliView, LightMem, LightMemConfig, MdView, OutputFormat, ResolvedConnection};
+
+fn render_config_output(
+    cfg: &LightMemConfig,
+    saved: bool,
+    fmt: OutputFormat,
+    effective_db: Option<&Path>,
+    global: bool,
+) -> Result<()> {
+    if fmt.is_md() {
+        MdView::render_config(cfg, saved, effective_db, global)
+    } else if fmt.is_json() {
+        CliView::render_config(cfg, saved, true, effective_db, global)
+    } else {
+        terminal::render_config(cfg, saved, effective_db, global)
+    }
+}
+
+fn render_plan_output(
+    cfg: &LightMemConfig,
+    plan: &serde_json::Value,
+    fmt: OutputFormat,
+) -> Result<()> {
+    if fmt.is_md() {
+        MdView::render_configuration_plan(cfg, plan)
+    } else {
+        CliView::render_configuration_plan(cfg, plan, fmt.is_json())
+    }
+}
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -70,12 +98,12 @@ pub fn apply_configuration(
     proposed: &LightMemConfig,
     db_path: &Path,
     yes: bool,
-    json: bool,
+    fmt: OutputFormat,
 ) -> Result<bool> {
     let identity = proposed.embedding_identity()?;
     if previous.embedding_identity()? != identity && db_path.exists() {
         let lm = LightMem::open_at(db_path, proposed.clone())?;
-        if !migrate_embeddings(&lm, yes, json, false)? {
+        if !migrate_embeddings(&lm, yes, fmt.is_machine(), false)? {
             return Ok(false);
         }
     }
@@ -136,12 +164,12 @@ pub fn handle_doctor(
     scope: Option<lightmem::MemoryScope>,
     session: Option<&str>,
     remote: Option<&str>,
-    json: bool,
+    fmt: OutputFormat,
 ) -> Result<()> {
-    terminal::doctor(db, global, connection, scope, session, remote, json)
+    terminal::doctor_with_format(db, global, connection, scope, session, remote, fmt)
 }
 
-pub fn handle_local(global: bool, json: bool) -> Result<()> {
+pub fn handle_local(global: bool, fmt: OutputFormat) -> Result<()> {
     let mut cfg = LightMemConfig::load();
     let was_remote = cfg.remote_url.is_some() || cfg.api_key.is_some();
     cfg.remote_url = None;
@@ -149,7 +177,7 @@ pub fn handle_local(global: bool, json: bool) -> Result<()> {
     cfg.save()?;
 
     let default_vault = LightMemConfig::resolve_db_path(global);
-    if json {
+    if fmt.is_json() {
         println!(
             "{}",
             serde_json::json!({
@@ -159,6 +187,11 @@ pub fn handle_local(global: bool, json: bool) -> Result<()> {
                 "previous_remote_cleared": was_remote,
             })
         );
+    } else if fmt.is_md() {
+        println!("# Mode: Local\n");
+        println!("- **Status:** ok");
+        println!("- **Vault:** `{}`", default_vault.display());
+        println!("- **Previous Remote Cleared:** {}", was_remote);
     } else {
         println!(
             "{} {}",
@@ -184,7 +217,11 @@ pub fn handle_local(global: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_remote(url: Option<String>, api_key: Option<String>, json: bool) -> Result<()> {
+pub fn handle_remote(
+    url: Option<String>,
+    api_key: Option<String>,
+    fmt: OutputFormat,
+) -> Result<()> {
     let mut cfg = LightMemConfig::load();
     let (target_url, new_api_key) = match url {
         Some(u) => {
@@ -211,7 +248,7 @@ pub fn handle_remote(url: Option<String>, api_key: Option<String>, json: bool) -
     let probe_res = client.stats();
     let is_connected = probe_res.is_ok();
 
-    if json {
+    if fmt.is_json() {
         println!(
             "{}",
             serde_json::json!({
@@ -222,6 +259,12 @@ pub fn handle_remote(url: Option<String>, api_key: Option<String>, json: bool) -
                 "connected": is_connected,
             })
         );
+    } else if fmt.is_md() {
+        println!("# Mode: Remote\n");
+        println!("- **Status:** ok");
+        println!("- **Remote URL:** `{}`", target_url);
+        println!("- **API Key Configured:** {}", cfg.api_key.is_some());
+        println!("- **Connected:** {}", is_connected);
     } else {
         println!(
             "{} {}",
@@ -286,17 +329,13 @@ pub fn handle_model(
     provider_or_model: Option<String>,
     api_key: Option<String>,
     endpoint: Option<String>,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
 ) -> Result<()> {
     let mut cfg = LightMemConfig::try_load()?;
     if provider_or_model.is_none() && api_key.is_none() && endpoint.is_none() {
-        if json {
-            CliView::render_config(&cfg, false, true, effective_db, global)?;
-        } else {
-            terminal::render_config(&cfg, false, effective_db, global)?;
-        }
+        render_config_output(&cfg, false, fmt, effective_db, global)?;
         return Ok(());
     }
 
@@ -345,12 +384,12 @@ pub fn handle_model(
     }
 
     terminal::validate(&cfg)?;
-    if !apply_configuration(&previous, &cfg, &path, true, json)? {
+    if !apply_configuration(&previous, &cfg, &path, true, fmt)? {
         return Ok(());
     }
 
-    if json {
-        CliView::render_config(&cfg, true, true, effective_db, global)?;
+    if fmt.is_machine() {
+        render_config_output(&cfg, true, fmt, effective_db, global)?;
     } else {
         println!(
             "\n  {} {}",
@@ -402,7 +441,7 @@ pub fn handle_config(
     remote: Option<String>,
     api_key: Option<String>,
     clear_remote: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -420,8 +459,8 @@ pub fn handle_config(
             .unwrap_or(false);
     if is_reload {
         let reloaded = LightMemConfig::try_load()?;
-        if json {
-            CliView::render_config(&reloaded, false, true, effective_db, global)?;
+        if fmt.is_machine() {
+            render_config_output(&reloaded, false, fmt, effective_db, global)?;
         } else {
             println!(
                 "\n  {} Configuration reloaded from disk.",
@@ -438,7 +477,7 @@ pub fn handle_config(
             "path" => {
                 let cfg_dir = LightMemConfig::config_dir();
                 let cfg_file = LightMemConfig::config_file();
-                if json {
+                if fmt.is_json() {
                     println!(
                         "{}",
                         serde_json::json!({
@@ -447,6 +486,11 @@ pub fn handle_config(
                             "db_path": path,
                         })
                     );
+                } else if fmt.is_md() {
+                    println!("# Configuration Paths\n");
+                    println!("- **Config Dir:** `{}`", cfg_dir.display());
+                    println!("- **Config File:** `{}`", cfg_file.display());
+                    println!("- **Active DB:** `{}`", path.display());
                 } else {
                     println!("Config dir:  {}", cfg_dir.display());
                     println!("Config file: {}", cfg_file.display());
@@ -458,8 +502,12 @@ pub fn handle_config(
                 let key = action_key.context("Usage: lmem config get <KEY>")?;
                 let cfg_loaded = LightMemConfig::try_load()?;
                 let val = cfg_loaded.get_field(&key)?;
-                if json {
+                if fmt.is_json() {
                     println!("{}", serde_json::json!({ "key": key, "value": val }));
+                } else if fmt.is_md() {
+                    println!("# Config Value\n");
+                    println!("- **Key:** `{}`", key);
+                    println!("- **Value:** `{}`", val);
                 } else if let Some(s) = val.as_str() {
                     println!("{s}");
                 } else {
@@ -476,16 +524,12 @@ pub fn handle_config(
                 terminal::validate(&cfg)?;
                 if dry_run {
                     let plan = configuration_plan(&previous, &cfg, &path)?;
-                    return CliView::render_configuration_plan(&cfg, &plan, json);
+                    return render_plan_output(&cfg, &plan, fmt);
                 }
-                if !apply_configuration(&previous, &cfg, &path, yes, json)? {
+                if !apply_configuration(&previous, &cfg, &path, yes, fmt)? {
                     return Ok(());
                 }
-                if json {
-                    CliView::render_config(&cfg, true, true, effective_db, global)?;
-                } else {
-                    terminal::render_config(&cfg, true, effective_db, global)?;
-                }
+                render_config_output(&cfg, true, fmt, effective_db, global)?;
                 return Ok(());
             }
             "reset" => {
@@ -494,10 +538,11 @@ pub fn handle_config(
                 terminal::validate(&cfg)?;
                 if dry_run {
                     let plan = configuration_plan(&previous, &cfg, &path)?;
-                    return CliView::render_configuration_plan(&cfg, &plan, json);
+                    return render_plan_output(&cfg, &plan, fmt);
                 }
                 if !yes {
-                    if !json && io::stdin().is_terminal() && io::stderr().is_terminal() {
+                    if !fmt.is_machine() && io::stdin().is_terminal() && io::stderr().is_terminal()
+                    {
                         anyhow::ensure!(
                             terminal::confirm(
                                 "Reset shared configuration to defaults? (Vault memories are preserved)",
@@ -511,14 +556,10 @@ pub fn handle_config(
                         );
                     }
                 }
-                if !apply_configuration(&previous, &cfg, &path, yes, json)? {
+                if !apply_configuration(&previous, &cfg, &path, yes, fmt)? {
                     return Ok(());
                 }
-                if json {
-                    CliView::render_config(&cfg, true, true, effective_db, global)?;
-                } else {
-                    terminal::render_config(&cfg, true, effective_db, global)?;
-                }
+                render_config_output(&cfg, true, fmt, effective_db, global)?;
                 return Ok(());
             }
             _ => {
@@ -533,8 +574,8 @@ pub fn handle_config(
     let cfg_loaded = LightMemConfig::try_load()?;
     if edit {
         anyhow::ensure!(
-            !json,
-            "Use config flags with --json; --edit requires a terminal."
+            !fmt.is_machine(),
+            "Use config flags with --json/--md; --edit requires a terminal."
         );
         let Some(proposed) = terminal::edit_configuration(&cfg_loaded)? else {
             return Ok(());
@@ -547,7 +588,7 @@ pub fn handle_config(
             false,
         )? {
             terminal::ensure_unchanged(&cfg_loaded)?;
-            if apply_configuration(&cfg_loaded, &proposed, &path, true, false)? {
+            if apply_configuration(&cfg_loaded, &proposed, &path, true, OutputFormat::Terminal)? {
                 terminal::render_config(&proposed, true, effective_db, global)?;
             }
         } else {
@@ -568,8 +609,14 @@ pub fn handle_config(
             "memory_saved": false,
             "tests": "local saved embedding configuration; answer quality and remote vault health are separate"
         });
-        if json {
+        if fmt.is_json() {
             println!("{}", serde_json::to_string_pretty(&result)?);
+        } else if fmt.is_md() {
+            println!("# Embedding Engine Verified\n");
+            println!("- **Status:** ok");
+            println!("- **Backend:** `{}`", cfg_loaded.backend);
+            println!("- **Dimensions:** {}", dimensions);
+            println!("- **Memory Saved:** false");
         } else {
             println!();
             println!(
@@ -605,7 +652,17 @@ pub fn handle_config(
         let removed = lm.clear_all(true)?;
         drop(lm);
         remove_db_files(&db_path);
-        CliView::render_clear_with_backup(removed, true, &db_path, backup_path.as_deref(), json)?;
+        if fmt.is_md() {
+            MdView::render_clear(removed, true, &db_path, backup_path.as_deref())?;
+        } else {
+            CliView::render_clear_with_backup(
+                removed,
+                true,
+                &db_path,
+                backup_path.as_deref(),
+                fmt.is_json(),
+            )?;
+        }
         return Ok(());
     }
 
@@ -796,19 +853,19 @@ pub fn handle_config(
     terminal::validate(&cfg)?;
     if dry_run {
         let plan = configuration_plan(&previous, &cfg, &path)?;
-        return CliView::render_configuration_plan(&cfg, &plan, json);
+        return render_plan_output(&cfg, &plan, fmt);
     }
-    if changed && !apply_configuration(&previous, &cfg, &path, yes, json)? {
+    if changed && !apply_configuration(&previous, &cfg, &path, yes, fmt)? {
         return Ok(());
     }
-    if !changed && had_download && !json {
+    if !changed && had_download && !fmt.is_machine() {
         println!(
             "\n  {} Downloaded ONNX model assets.",
             CliView::emerald_bold("✓")
         );
     }
-    if json {
-        CliView::render_config(&cfg, changed || had_download, true, effective_db, global)?;
+    if fmt.is_machine() {
+        render_config_output(&cfg, changed || had_download, fmt, effective_db, global)?;
     } else {
         terminal::render_config(&cfg, changed, effective_db, global)?;
     }
@@ -823,13 +880,13 @@ pub fn handle_setup(
     entity_extraction: Option<String>,
     dry_run: bool,
     yes: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
 ) -> Result<()> {
     let previous = LightMemConfig::try_load()?;
     let mut cfg = previous.clone();
-    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal() && !json;
+    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal() && !fmt.is_machine();
     let explicit = preset.is_some()
         || url.is_some()
         || model.is_some()
@@ -869,7 +926,7 @@ pub fn handle_setup(
     terminal::validate(&cfg)?;
     let plan = configuration_plan(&previous, &cfg, &path)?;
     if dry_run {
-        return CliView::render_configuration_plan(&cfg, &plan, json);
+        return render_plan_output(&cfg, &plan, fmt);
     }
     if !yes {
         anyhow::ensure!(
@@ -887,11 +944,11 @@ pub fn handle_setup(
         }
     }
     terminal::ensure_unchanged(&previous)?;
-    if !apply_configuration(&previous, &cfg, &path, true, json)? {
+    if !apply_configuration(&previous, &cfg, &path, true, fmt)? {
         return Ok(());
     }
-    if json {
-        CliView::render_config(&cfg, true, true, effective_db, global)?;
+    if fmt.is_machine() {
+        render_config_output(&cfg, true, fmt, effective_db, global)?;
     } else {
         terminal::render_config(&cfg, true, effective_db, global)?;
         if interactive && !yes {
@@ -904,20 +961,31 @@ pub fn handle_setup(
 
 pub fn handle_reindex(
     yes: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
-    let migrated = migrate_embeddings(&lm, yes, json, true)?;
-    if json {
+    let migrated = migrate_embeddings(&lm, yes, fmt.is_machine(), true)?;
+    if fmt.is_json() {
         let obj = serde_json::json!({
             "status": if migrated { "ok" } else { "cancelled" },
             "embedding_identity": lm.requested_embedding_identity(),
             "db": lm.db_path().display().to_string(),
         });
         println!("{}", serde_json::to_string_pretty(&obj)?);
+    } else if fmt.is_md() {
+        println!("# Reindex\n");
+        println!(
+            "- **Status:** {}",
+            if migrated { "ok" } else { "cancelled" }
+        );
+        println!(
+            "- **Embedding Identity:** `{}`",
+            lm.requested_embedding_identity()
+        );
+        println!("- **Vault:** `{}`", lm.db_path().display());
     }
     Ok(())
 }

@@ -3239,6 +3239,14 @@ impl CliView {
     }
 
     /// Render a standardized, branded LightMem error card with reasons and actionable suggestions.
+    pub fn render_error_fmt(err: &CliErrorCard, fmt: crate::OutputFormat) {
+        if fmt.is_md() {
+            crate::MdView::render_error(err);
+        } else {
+            Self::render_error(err, fmt.is_json());
+        }
+    }
+
     pub fn render_error(err: &CliErrorCard, json: bool) {
         if json {
             let details_map: serde_json::Map<String, serde_json::Value> = err
@@ -3324,6 +3332,10 @@ impl CliView {
     /// Parse and render a model or embedding HTTP error using a standardized LightMem error card.
     /// Returns `true` if the error was recognized as a model error and rendered, or `false` otherwise.
     pub fn try_render_model_error(err_str: &str, json: bool) -> bool {
+        Self::try_render_model_error_fmt(err_str, crate::OutputFormat::from_flags(json, false))
+    }
+
+    pub fn try_render_model_error_fmt(err_str: &str, fmt: crate::OutputFormat) -> bool {
         let lower_raw = err_str.to_lowercase();
         let is_embedding = lower_raw.contains("/v1/embeddings")
             || lower_raw.contains("/api/embeddings")
@@ -3638,14 +3650,14 @@ impl CliView {
         let borrowed_details: Vec<(&str, &str)> =
             details_vec.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-        Self::render_error(
+        Self::render_error_fmt(
             &CliErrorCard {
                 title,
                 reason: &reason_str,
                 details: &borrowed_details,
                 suggestions,
             },
-            json,
+            fmt,
         );
 
         true
@@ -3653,9 +3665,13 @@ impl CliView {
 
     /// Render a known model error or fallback to a general error card for answer generation.
     pub fn render_llm_or_error(err: &anyhow::Error, json: bool) {
+        Self::render_llm_or_error_fmt(err, crate::OutputFormat::from_flags(json, false));
+    }
+
+    pub fn render_llm_or_error_fmt(err: &anyhow::Error, fmt: crate::OutputFormat) {
         let err_str = err.to_string();
-        if !Self::try_render_model_error(&err_str, json) {
-            Self::render_error(
+        if !Self::try_render_model_error_fmt(&err_str, fmt) {
+            Self::render_error_fmt(
                 &CliErrorCard {
                     title: "Answer Generation Failed",
                     reason: &err_str,
@@ -3666,22 +3682,437 @@ impl CliView {
                         ("Switch to local model:", "lmem config --preset local"),
                     ],
                 },
-                json,
+                fmt,
             );
         }
     }
 
     /// Try to render any known error (such as model or chat error) as a branded card.
     pub fn try_render_known_error(err: &anyhow::Error, json: bool) -> bool {
+        Self::try_render_known_error_fmt(err, crate::OutputFormat::from_flags(json, false))
+    }
+
+    pub fn try_render_known_error_fmt(err: &anyhow::Error, fmt: crate::OutputFormat) -> bool {
         if let Some(me) = err.downcast_ref::<crate::models::ModelError>() {
             let formatted = format!(
                 "Chat completions request to {} (model '{}') failed: {}",
                 me.endpoint, me.model, me.details
             );
-            return Self::try_render_model_error(&formatted, json);
+            return Self::try_render_model_error_fmt(&formatted, fmt);
         }
         let err_str = err.to_string();
-        Self::try_render_model_error(&err_str, json)
+        Self::try_render_model_error_fmt(&err_str, fmt)
+    }
+
+    fn print_skill_header(title: &str) {
+        println!();
+        println!("  {} {}", Self::crimson_bold("❖"), Self::white_bold(title));
+        println!(
+            "  {}",
+            Self::crimson("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        );
+    }
+
+    pub fn render_skill_added(
+        skill: &crate::models::SkillRecord,
+        extractor: &str,
+        db_path: &Path,
+        json: bool,
+    ) -> Result<()> {
+        if json {
+            let payload = serde_json::json!({
+                "skill": skill,
+                "keyword_extractor": extractor,
+                "skills_db": db_path,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
+        Self::print_skill_header("SKILL INDEXED");
+        println!(
+            "  {} [{}] {}  {} {} {}  {} {}",
+            Self::emerald_bold("◈"),
+            Self::violet_bold("skill"),
+            Self::white_bold(&skill.name),
+            Self::emerald_bold(&skill.file_count.to_string()),
+            Self::slate("file(s)"),
+            Self::slate("·"),
+            Self::gold_bold(&skill.keywords.len().to_string()),
+            Self::slate("keyword(s)")
+        );
+        if !skill.description.is_empty() {
+            println!(
+                "    {} {}",
+                Self::slate("├─"),
+                Self::slate(&skill.description)
+            );
+        }
+        if !skill.keywords.is_empty() {
+            let preview: Vec<&str> = skill.keywords.iter().take(12).map(String::as_str).collect();
+            let more = skill.keywords.len().saturating_sub(preview.len());
+            let suffix = if more > 0 {
+                format!(" (+{} more)", more)
+            } else {
+                String::new()
+            };
+            println!(
+                "    {} {} {}{}",
+                Self::slate("├─"),
+                Self::pad_styled("Keywords:", Self::slate("Keywords:"), 12),
+                Self::violet(&preview.join(", ")),
+                Self::slate(&suffix)
+            );
+        }
+        println!(
+            "    {} {} {}",
+            Self::slate("├─"),
+            Self::pad_styled("Folder:", Self::slate("Folder:"), 12),
+            Self::format_path(Path::new(&skill.folder_path))
+        );
+        println!(
+            "    {} {} {}",
+            Self::slate("├─"),
+            Self::pad_styled("Skills DB:", Self::slate("Skills DB:"), 12),
+            Self::format_path(db_path)
+        );
+        println!(
+            "    {} {} {}",
+            Self::slate("╰─▸"),
+            Self::pad_styled("Extractor:", Self::slate("Extractor:"), 12),
+            Self::emerald(&skill.keyword_source)
+        );
+        println!();
+        Ok(())
+    }
+
+    pub fn render_skill_sync(report: &crate::models::SkillSyncReport, json: bool) -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string_pretty(report)?);
+            return Ok(());
+        }
+        Self::print_skill_header("SKILLS SYNC COMPLETE");
+        println!(
+            "  {} Added: {}  {}  Updated: {}  {}  Unchanged: {}  {}  Removed: {}",
+            Self::emerald_bold("◈"),
+            Self::emerald_bold(&report.added.len().to_string()),
+            Self::slate("·"),
+            Self::gold_bold(&report.updated.len().to_string()),
+            Self::slate("·"),
+            Self::white_bold(&report.unchanged.len().to_string()),
+            Self::slate("·"),
+            Self::crimson_bold(&report.removed.len().to_string()),
+        );
+        println!(
+            "    {} {} {}",
+            Self::slate("├─"),
+            Self::slate("Extractor:"),
+            Self::emerald(&report.keyword_extractor)
+        );
+        for (idx, (label, badge, list)) in [
+            ("Added", Self::emerald_bold("[+]"), &report.added),
+            ("Updated", Self::gold_bold("[~]"), &report.updated),
+            ("Removed", Self::crimson_bold("[-]"), &report.removed),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if !list.is_empty() {
+                let branch = if idx == 2 { "╰─▸" } else { "├─" };
+                println!(
+                    "    {} {} {}: {}",
+                    Self::slate(branch),
+                    badge,
+                    Self::white_bold(label),
+                    list.join(", ")
+                );
+            }
+        }
+        println!();
+        Ok(())
+    }
+
+    pub fn render_skill_search(
+        hits: &[crate::models::SkillSearchHit],
+        query: &str,
+        include_body: bool,
+        json: bool,
+    ) -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string_pretty(hits)?);
+            return Ok(());
+        }
+        println!();
+        if hits.is_empty() {
+            println!(
+                "  {} {}",
+                Self::crimson_bold("⌖"),
+                Self::slate(&format!("No matching skills found for \"{}\".", query))
+            );
+            println!();
+            return Ok(());
+        }
+        let count_label = if hits.len() == 1 { "skill" } else { "skills" };
+        println!(
+            "  {} Found {} matching {} for {}",
+            Self::crimson_bold("⌖"),
+            Self::crimson_bold(&hits.len().to_string()),
+            count_label,
+            Self::white_bold(&format!("\"{}\"", query))
+        );
+        println!(
+            "  {}",
+            Self::crimson("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        );
+        for (idx, hit) in hits.iter().enumerate() {
+            println!(
+                "  {} [{}] {} {} {} {}",
+                Self::crimson_bold(&format!("{:02}.", idx + 1)),
+                Self::violet_bold("skill"),
+                Self::white_bold(&hit.skill.name),
+                Self::confidence_bar(hit.score),
+                Self::rose(&format!("{:.3}", hit.score)),
+                Self::slate(&format!("({} kw)", hit.matched_keywords.len()))
+            );
+            if !hit.skill.description.is_empty() {
+                println!("     {} {}", Self::slate("│"), hit.skill.description);
+            }
+            println!(
+                "     {} {} {}: {}",
+                Self::slate("│"),
+                Self::gold(&hit.matched_source),
+                Self::slate("→"),
+                Self::slate(&hit.matched_excerpt)
+            );
+            let mut meta = vec![format!(
+                "{} {}",
+                Self::slate("Files:"),
+                Self::emerald_bold(&hit.matched_files.join(", "))
+            )];
+            if !hit.matched_keywords.is_empty() {
+                meta.push(format!(
+                    "{} {}",
+                    Self::slate("Matched:"),
+                    Self::gold(&hit.matched_keywords.join(", "))
+                ));
+            }
+            if !hit.skill.tags.is_empty() {
+                meta.push(format!(
+                    "{} {}",
+                    Self::slate("Tags:"),
+                    Self::violet(&hit.skill.tags.join(", "))
+                ));
+            }
+            println!(
+                "     {} {}",
+                Self::slate("╰─▸"),
+                meta.join(&format!(" {} ", Self::slate("·")))
+            );
+            if include_body {
+                if let Some(ref body) = hit.skill_md {
+                    println!(
+                        "     {} {}",
+                        Self::slate("───"),
+                        Self::gold(&hit.skill.skill_md_path)
+                    );
+                    println!("{}", body);
+                }
+            }
+            if idx + 1 < hits.len() {
+                println!();
+            }
+        }
+        println!();
+        Ok(())
+    }
+
+    pub fn render_skill_list(
+        skills: &[crate::models::SkillRecord],
+        meta: &crate::models::SkillIndexMeta,
+        json: bool,
+    ) -> Result<()> {
+        if json {
+            let payload = serde_json::json!({
+                "meta": meta,
+                "skills": skills,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
+        Self::print_skill_header("AGENT SKILLS INDEX");
+        println!(
+            "  {} Skills: {}  {}  Keywords: {}  {}  Mode: {}",
+            Self::crimson_bold("◈"),
+            Self::emerald_bold(&skills.len().to_string()),
+            Self::slate("·"),
+            Self::gold_bold(&meta.keywords_count.to_string()),
+            Self::slate("·"),
+            Self::white_bold(&meta.mode)
+        );
+        println!(
+            "  {} {} {}",
+            Self::slate("◈"),
+            Self::slate("Extractor:"),
+            Self::violet(&meta.keyword_extractor)
+        );
+        println!();
+        if skills.is_empty() {
+            println!(
+                "  {} No skills indexed yet. Run {} or {}.",
+                Self::slate("○"),
+                Self::gold("lmem skill add <folder>"),
+                Self::gold("lmem skill sync")
+            );
+            println!();
+            return Ok(());
+        }
+        let name_w = skills
+            .iter()
+            .map(|s| s.name.chars().count())
+            .max()
+            .unwrap_or(8)
+            .clamp(14, 30);
+        println!(
+            "  {}  {}  {}  {}  {}",
+            Self::pad_styled("SKILL", Self::slate("SKILL"), name_w),
+            Self::pad_right_styled("FILES", Self::slate("FILES"), 5),
+            Self::pad_right_styled("KW", Self::slate("KW"), 4),
+            Self::pad_styled("SOURCE", Self::slate("SOURCE"), 14),
+            Self::slate("DESCRIPTION")
+        );
+        println!("  {}", Self::slate(&"─".repeat(name_w + 52)));
+        for s in skills {
+            let desc: String = if s.description.chars().count() > 48 {
+                let head: String = s.description.chars().take(45).collect();
+                format!("{}...", head)
+            } else {
+                s.description.clone()
+            };
+            let src: String = if s.keyword_source.chars().count() > 14 {
+                let head: String = s.keyword_source.chars().take(11).collect();
+                format!("{}...", head)
+            } else {
+                s.keyword_source.clone()
+            };
+            println!(
+                "  {}  {}  {}  {}  {}",
+                Self::pad_styled(&s.name, Self::white_bold(&s.name), name_w),
+                Self::pad_right_styled(
+                    &s.file_count.to_string(),
+                    Self::emerald(&s.file_count.to_string()),
+                    5
+                ),
+                Self::pad_right_styled(
+                    &s.keywords.len().to_string(),
+                    Self::gold(&s.keywords.len().to_string()),
+                    4
+                ),
+                Self::pad_styled(&src, Self::slate(&src), 14),
+                Self::slate(&desc)
+            );
+        }
+        println!();
+        Ok(())
+    }
+
+    pub fn render_skill_get(
+        skill: &crate::models::SkillRecord,
+        content: &str,
+        files: &[String],
+        rel_file: Option<&str>,
+        json: bool,
+    ) -> Result<()> {
+        if json {
+            let payload = serde_json::json!({
+                "skill": skill,
+                "file": rel_file.unwrap_or("SKILL.md"),
+                "content": content,
+                "extra_files": files,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
+        Self::print_skill_header(&format!(
+            "SKILL: {} ({})",
+            skill.name,
+            rel_file.unwrap_or("SKILL.md")
+        ));
+        if !files.is_empty() {
+            let shown: Vec<&str> = files.iter().take(8).map(String::as_str).collect();
+            let more = files.len().saturating_sub(shown.len());
+            let suffix = if more > 0 {
+                format!(" (+{} more)", more)
+            } else {
+                String::new()
+            };
+            println!(
+                "  {} {} {}{}",
+                Self::slate("◈"),
+                Self::slate("Inside files:"),
+                Self::emerald(&shown.join(", ")),
+                Self::slate(&suffix)
+            );
+            println!();
+        }
+        println!("{}", content);
+        Ok(())
+    }
+
+    pub fn render_skill_removed(
+        name: &str,
+        removed: bool,
+        purged_files: bool,
+        json: bool,
+    ) -> Result<()> {
+        if json {
+            let payload = serde_json::json!({
+                "name": name,
+                "removed": removed,
+                "purged_files": purged_files,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
+        Self::print_skill_header("SKILL REMOVE");
+        if removed {
+            println!(
+                "  {} Removed skill '{}' from skills index{}.",
+                Self::emerald_bold("◈"),
+                Self::white_bold(name),
+                if purged_files {
+                    " and purged folder"
+                } else {
+                    ""
+                }
+            );
+        } else {
+            println!(
+                "  {} Skill '{}' was not found.",
+                Self::gold_bold("!"),
+                Self::white_bold(name)
+            );
+        }
+        println!();
+        Ok(())
+    }
+
+    pub fn render_skill_reindexed(count: usize, extractor: &str, json: bool) -> Result<()> {
+        if json {
+            let payload = serde_json::json!({
+                "reindexed": count,
+                "keyword_extractor": extractor,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
+        Self::print_skill_header("SKILLS REINDEXED");
+        println!(
+            "  {} Re-extracted keywords for {} skill(s) (extractor: {}).",
+            Self::emerald_bold("◈"),
+            Self::white_bold(&count.to_string()),
+            Self::emerald(extractor)
+        );
+        println!();
+        Ok(())
     }
 }
 

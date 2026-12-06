@@ -1,5 +1,5 @@
 use anyhow::Result;
-use lightmem::{CliView, ResolvedConnection};
+use lightmem::{CliView, MdView, OutputFormat, ResolvedConnection};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
@@ -10,19 +10,23 @@ pub fn handle_conflicts(
     yes: bool,
     reranker: Option<String>,
     min_similarity: f32,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
-    if !migrate_embeddings(&lm, false, json, false)? {
+    if !migrate_embeddings(&lm, false, fmt.is_machine(), false)? {
         return Ok(());
     }
 
-    if yes || json || !io::stdin().is_terminal() {
+    if yes || fmt.is_machine() || !io::stdin().is_terminal() {
         let conflicts = lm.find_conflicts_with_options(yes, min_similarity, reranker.as_deref())?;
-        CliView::render_conflicts(&conflicts, yes, lm.db_path(), json)?;
+        if fmt.is_md() {
+            MdView::render_conflicts(&conflicts, yes, lm.db_path())?;
+        } else {
+            CliView::render_conflicts(&conflicts, yes, lm.db_path(), fmt.is_json())?;
+        }
     } else {
         let conflicts =
             lm.find_conflicts_with_options(false, min_similarity, reranker.as_deref())?;
@@ -102,33 +106,47 @@ pub fn handle_link(
     target: String,
     relation: String,
     weight: f32,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
     let (src_id, dst_id) = lm.link(&source, &target, Some(&relation), Some(weight))?;
-    CliView::render_link(&src_id, &dst_id, &relation, weight, json)
+    if fmt.is_md() {
+        MdView::render_link(&src_id, &dst_id, &relation, weight)
+    } else {
+        CliView::render_link(&src_id, &dst_id, &relation, weight, fmt.is_json())
+    }
 }
 
 pub fn handle_unlink(
     source: String,
     target: String,
     relation: Option<String>,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
     let removed = lm.unlink(&source, &target, relation.as_deref())?;
-    CliView::render_unlink(&source, &target, relation.as_deref(), removed, json)
+    if fmt.is_md() {
+        MdView::render_unlink(&source, &target, relation.as_deref(), removed)
+    } else {
+        CliView::render_unlink(
+            &source,
+            &target,
+            relation.as_deref(),
+            removed,
+            fmt.is_json(),
+        )
+    }
 }
 
 pub fn handle_links(
     id: String,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -136,12 +154,16 @@ pub fn handle_links(
     let lm = open_controller(effective_db, global, connection)?;
     let links = lm.get_links(&id)?;
     let resolved_term = lm.get(&id)?.map(|m| m.id).unwrap_or(id);
-    CliView::render_links_list(&resolved_term, &links, json)
+    if fmt.is_md() {
+        MdView::render_links_list(&resolved_term, &links)
+    } else {
+        CliView::render_links_list(&resolved_term, &links, fmt.is_json())
+    }
 }
 
 pub fn handle_tags(
     query: String,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -152,38 +174,50 @@ pub fn handle_tags(
         let q_lower = query.trim().to_lowercase();
         all_tags.retain(|(t, _)| t.contains(&q_lower));
     }
-    CliView::render_tags(&all_tags, json)
+    if fmt.is_md() {
+        MdView::render_tags(&all_tags)
+    } else {
+        CliView::render_tags(&all_tags, fmt.is_json())
+    }
 }
 
 pub fn handle_related(
     id: String,
     hops: usize,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
     let related = lm.related(&id, hops)?;
-    CliView::render_related(&id, &related, json)
+    if fmt.is_md() {
+        MdView::render_related(&id, &related)
+    } else {
+        CliView::render_related(&id, &related, fmt.is_json())
+    }
 }
 
 pub fn handle_graph(
     focus: Option<String>,
     hops: usize,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     let lm = open_controller(effective_db, global, connection)?;
     let snapshot = lm.graph(focus.as_deref(), Some(hops))?;
-    CliView::render_graph(&snapshot, json)
+    if fmt.is_md() {
+        MdView::render_graph(&snapshot)
+    } else {
+        CliView::render_graph(&snapshot, fmt.is_json())
+    }
 }
 
 pub fn handle_autolink(
     min_similarity: f32,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -191,5 +225,14 @@ pub fn handle_autolink(
     let lm = open_controller(effective_db, global, connection)?;
     let new_links = lm.autolink(Some(min_similarity))?;
     let snapshot = lm.graph(None, None)?;
-    CliView::render_autolink(new_links, snapshot.nodes.len(), snapshot.edges.len(), json)
+    if fmt.is_md() {
+        MdView::render_autolink(new_links, snapshot.nodes.len(), snapshot.edges.len())
+    } else {
+        CliView::render_autolink(
+            new_links,
+            snapshot.nodes.len(),
+            snapshot.edges.len(),
+            fmt.is_json(),
+        )
+    }
 }

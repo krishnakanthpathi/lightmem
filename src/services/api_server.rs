@@ -233,6 +233,65 @@ pub struct ClearPayload {
     pub soft: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillSearchRequest {
+    pub query: String,
+    #[serde(default = "default_skill_search_limit")]
+    pub limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_similarity: Option<f32>,
+    #[serde(default)]
+    pub include_body: bool,
+}
+
+fn default_skill_search_limit() -> usize {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillAddRequest {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub symlink: bool,
+    #[serde(default)]
+    pub skip_files: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillSyncRequest {
+    #[serde(default)]
+    pub skip_files: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillRemoveRequest {
+    pub name: String,
+    #[serde(default)]
+    pub purge_files: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillReindexRequest {
+    #[serde(default)]
+    pub skip_files: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillListResponse {
+    pub meta: crate::models::SkillIndexMeta,
+    pub skills: Vec<crate::models::SkillRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillGetResponse {
+    pub skill: crate::models::SkillRecord,
+    pub file: String,
+    pub content: String,
+    pub extra_files: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     pub host: String,
@@ -1276,6 +1335,172 @@ fn handle_connection(
                     }
                 }
                 Err(e) => send_error(stream, 400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/v1/skills/search") | ("POST", "/skills/search") => {
+            let payload: SkillSearchRequest = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(stream, 400, "Bad Request", &format!("Invalid JSON: {}", e));
+                    return;
+                }
+            };
+            match controller.open_skills().and_then(|sc| {
+                sc.search(
+                    &payload.query,
+                    payload.limit,
+                    payload.min_similarity,
+                    payload.include_body,
+                )
+            }) {
+                Ok(hits) => send_json(stream, 200, "OK", &hits),
+                Err(e) => send_error(stream, 400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("GET", "/v1/skills/list") | ("GET", "/skills/list") => {
+            match controller.open_skills().and_then(|sc| sc.list()) {
+                Ok((skills, meta)) => {
+                    send_json(stream, 200, "OK", &SkillListResponse { meta, skills })
+                }
+                Err(e) => send_error(stream, 500, "Internal Server Error", &e.to_string()),
+            }
+        }
+
+        ("GET", "/v1/skills/get") | ("GET", "/skills/get") => {
+            let Some(name) = req.query.get("name").map(String::as_str) else {
+                send_error(stream, 400, "Bad Request", "Missing 'name' query parameter");
+                return;
+            };
+            let rel_file = req.query.get("file").map(String::as_str);
+            match controller
+                .open_skills()
+                .and_then(|sc| sc.get(name, rel_file))
+            {
+                Ok((skill, content, extra_files)) => send_json(
+                    stream,
+                    200,
+                    "OK",
+                    &SkillGetResponse {
+                        skill,
+                        file: rel_file.unwrap_or("SKILL.md").to_string(),
+                        content,
+                        extra_files,
+                    },
+                ),
+                Err(e) => send_error(stream, 404, "Not Found", &e.to_string()),
+            }
+        }
+
+        ("POST", "/v1/skills/add") | ("POST", "/skills/add") => {
+            let payload: SkillAddRequest = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(stream, 400, "Bad Request", &format!("Invalid JSON: {}", e));
+                    return;
+                }
+            };
+            let opts = crate::models::SkillAddOptions {
+                name: payload.name,
+                symlink: payload.symlink,
+                skip_files: payload.skip_files,
+                ..crate::models::SkillAddOptions::default()
+            };
+            match controller.open_skills().and_then(|sc| {
+                let rec = sc.add_folder(std::path::Path::new(&payload.path), opts)?;
+                let extractor = sc.keyword_extractor_label();
+                Ok((rec, extractor, sc.db_path().to_path_buf()))
+            }) {
+                Ok((skill, keyword_extractor, db_path)) => send_json(
+                    stream,
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "skill": skill,
+                        "keyword_extractor": keyword_extractor,
+                        "skills_db": db_path,
+                    }),
+                ),
+                Err(e) => send_error(stream, 400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/v1/skills/sync") | ("POST", "/skills/sync") => {
+            let payload: SkillSyncRequest = if req.body.is_empty() {
+                SkillSyncRequest::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_error(stream, 400, "Bad Request", &format!("Invalid JSON: {}", e));
+                        return;
+                    }
+                }
+            };
+            let opts = crate::models::SkillAddOptions {
+                skip_files: payload.skip_files,
+                ..crate::models::SkillAddOptions::default()
+            };
+            match controller.open_skills().and_then(|sc| sc.sync(opts)) {
+                Ok(report) => send_json(stream, 200, "OK", &report),
+                Err(e) => send_error(stream, 500, "Internal Server Error", &e.to_string()),
+            }
+        }
+
+        ("POST", "/v1/skills/remove") | ("POST", "/skills/remove") => {
+            let payload: SkillRemoveRequest = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(stream, 400, "Bad Request", &format!("Invalid JSON: {}", e));
+                    return;
+                }
+            };
+            match controller
+                .open_skills()
+                .and_then(|sc| sc.remove(&payload.name, payload.purge_files))
+            {
+                Ok(removed) => send_json(
+                    stream,
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "name": payload.name,
+                        "removed": removed,
+                        "purged_files": payload.purge_files,
+                    }),
+                ),
+                Err(e) => send_error(stream, 400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/v1/skills/reindex") | ("POST", "/skills/reindex") => {
+            let payload: SkillReindexRequest = if req.body.is_empty() {
+                SkillReindexRequest::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_error(stream, 400, "Bad Request", &format!("Invalid JSON: {}", e));
+                        return;
+                    }
+                }
+            };
+            match controller.open_skills().and_then(|sc| {
+                let count = sc.reindex(payload.skip_files)?;
+                let extractor = sc.keyword_extractor_label();
+                Ok((count, extractor))
+            }) {
+                Ok((reindexed, keyword_extractor)) => send_json(
+                    stream,
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "reindexed": reindexed,
+                        "keyword_extractor": keyword_extractor,
+                    }),
+                ),
+                Err(e) => send_error(stream, 500, "Internal Server Error", &e.to_string()),
             }
         }
 

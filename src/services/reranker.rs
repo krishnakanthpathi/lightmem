@@ -588,6 +588,17 @@ impl OllamaReranker {
         }
     }
 
+    pub fn from_config(config: &LightMemConfig) -> Option<Self> {
+        if !config.has_active_llm() {
+            return None;
+        }
+        Some(Self::with_api_key(
+            config.effective_ollama_url(),
+            Some(config.reranker.clone()),
+            config.effective_ollama_api_key(),
+        ))
+    }
+
     pub fn provider_prefix(&self) -> &'static str {
         if let Some(ref raw) = self.model {
             let l = raw.trim().to_lowercase();
@@ -995,6 +1006,73 @@ impl OllamaReranker {
             }
         }
     }
+
+    pub fn extract_keywords(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: u32,
+    ) -> Result<(String, Vec<String>)> {
+        let model_name = self.resolve_model();
+        let provider_label = format!("{}:{}", self.provider_prefix(), model_name);
+        let raw =
+            self.request_json_completion(&model_name, system_prompt, user_prompt, max_tokens)?;
+        let keywords = parse_keywords_json(&raw)?;
+        Ok((provider_label, keywords))
+    }
+}
+
+pub(crate) fn parse_keywords_json(raw: &str) -> Result<Vec<String>> {
+    let trimmed = raw.trim();
+    let after_think = if let Some(pos) = trimmed.rfind("</think>") {
+        let tail = trimmed[pos + "</think>".len()..].trim();
+        if !tail.is_empty() {
+            tail
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let parsed: serde_json::Value = if let Some(obj_slice) = extract_json_slice(after_think) {
+        serde_json::from_str(obj_slice)?
+    } else if let (Some(st), Some(en)) = (after_think.find('['), after_think.rfind(']')) {
+        if st < en {
+            serde_json::from_str(&after_think[st..=en])?
+        } else {
+            anyhow::bail!("LLM keyword output contained no valid JSON")
+        }
+    } else {
+        anyhow::bail!("LLM keyword output contained no valid JSON")
+    };
+
+    let arr = parsed
+        .as_array()
+        .or_else(|| parsed.get("keywords").and_then(|v| v.as_array()))
+        .or_else(|| parsed.get("terms").and_then(|v| v.as_array()))
+        .or_else(|| parsed.get("words").and_then(|v| v.as_array()))
+        .or_else(|| parsed.get("tags").and_then(|v| v.as_array()))
+        .context("LLM keyword response missing 'keywords' array")?;
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(raw_kw) = item.as_str() else {
+            continue;
+        };
+        let clean = raw_kw.trim().to_ascii_lowercase();
+        if clean.is_empty() || clean.len() > 64 {
+            continue;
+        }
+        if seen.insert(clean.clone()) {
+            out.push(clean);
+            if out.len() >= 40 {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Compact prompt form for LLM answer extraction and synthesis (minimal token footprint)

@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use colored::*;
 use lightmem::{
-    CliView, ConnectService, IdentityRegistry, LightMemConfig, ResolvedConnection, ServerOptions,
+    CliView, ConnectService, IdentityRegistry, LightMemConfig, MdView, OutputFormat,
+    ResolvedConnection, ServerOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, IsTerminal, Write};
@@ -62,31 +63,55 @@ fn terminate_pid(pid: u32) -> bool {
     !is_pid_alive(pid)
 }
 
-pub fn handle_identity(action: &IdentityCommand, json: bool, default_db: PathBuf) -> Result<()> {
+pub fn handle_identity(
+    action: &IdentityCommand,
+    fmt: OutputFormat,
+    default_db: PathBuf,
+) -> Result<()> {
     let registry = IdentityRegistry::open_default()?;
     match action {
         IdentityCommand::Status => {
             let overview = registry.status_overview(default_db)?;
-            CliView::render_vault_status_overview(&overview, json)?;
+            if fmt.is_md() {
+                MdView::render_vault_status_overview(&overview)?;
+            } else {
+                CliView::render_vault_status_overview(&overview, fmt.is_json())?;
+            }
         }
         IdentityCommand::UserAdd { id, name } => {
             let value = serde_json::to_value(registry.add_user(id, name.as_deref())?)?;
-            CliView::render_identity_entry("Registered user", &value, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_entry("Registered user", &value)?;
+            } else {
+                CliView::render_identity_entry("Registered user", &value, fmt.is_json())?;
+            }
         }
         IdentityCommand::UserRemove { id } => {
             let removed = registry.remove_user(id)?;
-            CliView::render_identity_removed("user", id, removed, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_removed("user", id, removed)?;
+            } else {
+                CliView::render_identity_removed("user", id, removed, fmt.is_json())?;
+            }
             if !removed {
                 return Err(AlreadyHandledError::new(format!("User '{}' not found", id)).into());
             }
         }
         IdentityCommand::AgentAdd { id, user, name } => {
             let value = serde_json::to_value(registry.add_agent(id, user, name.as_deref())?)?;
-            CliView::render_identity_entry("Registered agent", &value, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_entry("Registered agent", &value)?;
+            } else {
+                CliView::render_identity_entry("Registered agent", &value, fmt.is_json())?;
+            }
         }
         IdentityCommand::AgentRemove { id } => {
             let removed = registry.remove_agent(id)?;
-            CliView::render_identity_removed("agent", id, removed, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_removed("agent", id, removed)?;
+            } else {
+                CliView::render_identity_removed("agent", id, removed, fmt.is_json())?;
+            }
             if !removed {
                 return Err(AlreadyHandledError::new(format!("Agent '{}' not found", id)).into());
             }
@@ -94,11 +119,19 @@ pub fn handle_identity(action: &IdentityCommand, json: bool, default_db: PathBuf
         IdentityCommand::HarnessAdd { id, path, name } => {
             let value =
                 serde_json::to_value(registry.add_harness(id, path.clone(), name.as_deref())?)?;
-            CliView::render_identity_entry("Registered harness", &value, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_entry("Registered harness", &value)?;
+            } else {
+                CliView::render_identity_entry("Registered harness", &value, fmt.is_json())?;
+            }
         }
         IdentityCommand::HarnessRemove { id } => {
             let removed = registry.remove_harness(id)?;
-            CliView::render_identity_removed("harness", id, removed, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_removed("harness", id, removed)?;
+            } else {
+                CliView::render_identity_removed("harness", id, removed, fmt.is_json())?;
+            }
             if !removed {
                 return Err(AlreadyHandledError::new(format!("Harness '{}' not found", id)).into());
             }
@@ -119,7 +152,11 @@ pub fn handle_identity(action: &IdentityCommand, json: bool, default_db: PathBuf
                 project.clone(),
                 memory_scope.clone(),
             )?)?;
-            CliView::render_identity_entry("Registered connection", &value, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_entry("Registered connection", &value)?;
+            } else {
+                CliView::render_identity_entry("Registered connection", &value, fmt.is_json())?;
+            }
         }
         IdentityCommand::ConnectionUpdate {
             id,
@@ -137,11 +174,19 @@ pub fn handle_identity(action: &IdentityCommand, json: bool, default_db: PathBuf
                 memory_scope.clone(),
                 proj_arg,
             )?)?;
-            CliView::render_identity_entry("Updated connection", &value, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_entry("Updated connection", &value)?;
+            } else {
+                CliView::render_identity_entry("Updated connection", &value, fmt.is_json())?;
+            }
         }
         IdentityCommand::ConnectionRemove { id } => {
             let removed = registry.remove_connection(id)?;
-            CliView::render_identity_removed("connection", id, removed, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_removed("connection", id, removed)?;
+            } else {
+                CliView::render_identity_removed("connection", id, removed, fmt.is_json())?;
+            }
             if !removed {
                 return Err(
                     AlreadyHandledError::new(format!("Connection '{}' not found", id)).into(),
@@ -150,11 +195,19 @@ pub fn handle_identity(action: &IdentityCommand, json: bool, default_db: PathBuf
         }
         IdentityCommand::List { kind } => {
             let value = registry.list(kind)?;
-            CliView::render_identity_list(kind, &value, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_list(kind, &value)?;
+            } else {
+                CliView::render_identity_list(kind, &value, fmt.is_json())?;
+            }
         }
         IdentityCommand::Show { id } => {
             let value = serde_json::to_value(registry.resolve(id, None, None)?)?;
-            CliView::render_identity_entry("Connection", &value, json)?;
+            if fmt.is_md() {
+                MdView::render_identity_entry("Connection", &value)?;
+            } else {
+                CliView::render_identity_entry("Connection", &value, fmt.is_json())?;
+            }
         }
     }
     Ok(())
@@ -165,17 +218,18 @@ pub fn handle_connect(
     workspace: bool,
     path: Option<PathBuf>,
     list: bool,
-    json: bool,
+    fmt: OutputFormat,
     mcp: bool,
     connection: Option<&ResolvedConnection>,
 ) -> Result<()> {
     if let Some(connection) = connection {
         if list {
-            CliView::render_platforms_list(
-                &ConnectService::list_platforms(workspace),
-                workspace,
-                json,
-            )?;
+            let platforms = ConnectService::list_platforms(workspace);
+            if fmt.is_md() {
+                MdView::render_platforms_list(&platforms, workspace)?;
+            } else {
+                CliView::render_platforms_list(&platforms, workspace, fmt.is_json())?;
+            }
         } else {
             let results = ConnectService::connect_bound(
                 connection,
@@ -184,17 +238,33 @@ pub fn handle_connect(
                 path.as_deref(),
                 mcp,
             )?;
-            CliView::render_connect(&results, json)?;
+            if fmt.is_md() {
+                MdView::render_connect(&results)?;
+            } else {
+                CliView::render_connect(&results, fmt.is_json())?;
+            }
         }
     } else if mcp {
         let results = ConnectService::connect_mcp(platform.as_deref(), workspace)?;
-        CliView::render_connect(&results, json)?;
+        if fmt.is_md() {
+            MdView::render_connect(&results)?;
+        } else {
+            CliView::render_connect(&results, fmt.is_json())?;
+        }
     } else if list {
         let platforms = ConnectService::list_platforms(workspace);
-        CliView::render_platforms_list(&platforms, workspace, json)?;
+        if fmt.is_md() {
+            MdView::render_platforms_list(&platforms, workspace)?;
+        } else {
+            CliView::render_platforms_list(&platforms, workspace, fmt.is_json())?;
+        }
     } else {
         let results = ConnectService::connect(platform.as_deref(), workspace, path.as_deref())?;
-        CliView::render_connect(&results, json)?;
+        if fmt.is_md() {
+            MdView::render_connect(&results)?;
+        } else {
+            CliView::render_connect(&results, fmt.is_json())?;
+        }
     }
     Ok(())
 }
@@ -219,7 +289,7 @@ pub fn handle_serve(
     daemon: bool,
     stop: bool,
     status: bool,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -227,6 +297,7 @@ pub fn handle_serve(
     cli_connection: Option<&str>,
 ) -> Result<()> {
     let pid_file = LightMemConfig::config_dir().join("server.pid");
+    let json = fmt.is_json();
 
     if stop {
         if !pid_file.exists() {
@@ -235,6 +306,8 @@ pub fn handle_serve(
                     "{}",
                     serde_json::json!({ "status": "not_running", "pid": null })
                 );
+            } else if fmt.is_md() {
+                println!("# Server Daemon\n\n- **Status:** `not_running`");
             } else {
                 println!(
                     "{}",
@@ -258,6 +331,8 @@ pub fn handle_serve(
                 let _ = std::fs::remove_file(&pid_file);
                 if json {
                     println!("{}", serde_json::json!({ "status": "stopped", "pid": pid }));
+                } else if fmt.is_md() {
+                    println!("# Server Daemon\n\n- **Status:** `stopped`\n- **PID:** `{pid}`");
                 } else {
                     println!(
                         "  {} LightMem server daemon stopped (PID: {}).",
@@ -277,6 +352,10 @@ pub fn handle_serve(
                 println!(
                     "{}",
                     serde_json::json!({ "status": "not_running", "stale_pid": pid })
+                );
+            } else if fmt.is_md() {
+                println!(
+                    "# Server Daemon\n\n- **Status:** `not_running`\n- **Stale PID:** `{pid}`"
                 );
             } else {
                 println!(
@@ -299,6 +378,10 @@ pub fn handle_serve(
                     "{}",
                     serde_json::json!({ "status": "stopped", "running": false, "pid": null })
                 );
+                return Ok(());
+            }
+            if fmt.is_md() {
+                println!("# Server Daemon Status\n\n- **Status:** `stopped`\n- **Running:** false");
                 return Ok(());
             }
             println!(
@@ -350,6 +433,13 @@ pub fn handle_serve(
                         "started_at": started,
                         "log_file": LightMemConfig::config_dir().join("server.log"),
                     })
+                );
+                return Ok(());
+            }
+            if fmt.is_md() {
+                println!(
+                    "# Server Daemon Status\n\n- **Status:** `running`\n- **Healthy:** {}\n- **PID:** `{}`\n- **Address:** `http://{}:{}`",
+                    responding, pid, host_str, port_num
                 );
                 return Ok(());
             }
@@ -418,6 +508,12 @@ pub fn handle_serve(
                         "running": false,
                         "stale_pid": pid,
                     })
+                );
+                return Ok(());
+            }
+            if fmt.is_md() {
+                println!(
+                    "# Server Daemon Status\n\n- **Status:** `stopped`\n- **Stale PID:** `{pid}`"
                 );
                 return Ok(());
             }
@@ -634,26 +730,33 @@ pub fn handle_serve(
         };
         std::fs::write(&pid_file, serde_json::to_string_pretty(&daemon_info)?)?;
 
-        if json {
+        if fmt.is_machine() {
             let probe_host = if host == "0.0.0.0" {
                 "127.0.0.1"
             } else {
                 &host
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "status": "started",
-                    "pid": child_pid,
-                    "host": host,
-                    "port": port,
-                    "auth_enabled": key.is_some(),
-                    "api_key": key,
-                    "health_url": format!("http://{probe_host}:{port}/v1/health"),
-                    "log_file": log_path.display().to_string(),
-                    "pid_file": pid_file.display().to_string(),
-                }))?
-            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "started",
+                        "pid": child_pid,
+                        "host": host,
+                        "port": port,
+                        "auth_enabled": key.is_some(),
+                        "api_key": key,
+                        "health_url": format!("http://{probe_host}:{port}/v1/health"),
+                        "log_file": log_path.display().to_string(),
+                        "pid_file": pid_file.display().to_string(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "# Server Daemon Started\n\n- **PID:** `{}`\n- **Health:** `http://{}:{}/v1/health`",
+                    child_pid, probe_host, port
+                );
+            }
             return Ok(());
         }
 
@@ -800,11 +903,12 @@ pub fn handle_serve(
     Ok(())
 }
 
-pub fn handle_uninstall(purge_data: bool, yes: bool, json: bool) -> Result<()> {
+pub fn handle_uninstall(purge_data: bool, yes: bool, fmt: OutputFormat) -> Result<()> {
+    let json = fmt.is_machine();
     if json {
         anyhow::ensure!(
             yes,
-            "Non-interactive uninstallation via --json requires --yes"
+            "Non-interactive uninstallation via --json/--md requires --yes"
         );
     } else {
         println!(
@@ -955,12 +1059,16 @@ pub fn handle_uninstall(purge_data: bool, yes: bool, json: bool) -> Result<()> {
         }
     }
 
-    if json {
+    if fmt.is_json() {
         let obj = serde_json::json!({
             "status": "uninstalled",
             "purged_data": purge_data,
         });
         println!("{}", serde_json::to_string_pretty(&obj)?);
+        return Ok(());
+    }
+    if fmt.is_md() {
+        println!("# Uninstalled\n\n- **Purged Data:** {}", purge_data);
         return Ok(());
     }
 

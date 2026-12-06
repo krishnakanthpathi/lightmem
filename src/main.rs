@@ -4,7 +4,9 @@ mod terminal;
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use clap::{Parser, Subcommand};
-use lightmem::{parse_ttl_duration, CliView, HistoryService, MemoryStatus, MemoryType};
+use lightmem::{
+    parse_ttl_duration, CliView, HistoryService, MemoryStatus, MemoryType, OutputFormat,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -54,6 +56,10 @@ pub struct Cli {
     /// Output as JSON across all subcommands
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Output as clean Markdown (LLM-friendly) across all subcommands
+    #[arg(long, global = true, conflicts_with = "json")]
+    pub md: bool,
 }
 
 #[derive(Subcommand)]
@@ -876,7 +882,7 @@ pub enum Commands {
     },
 
     /// Connect and deploy LightMem agent skill to AI environments (Antigravity, Codex, Hermes, Cursor, Claude, Agents)
-    #[command(visible_aliases = ["skill", "skills", "agent"])]
+    #[command(visible_aliases = ["agent"])]
     Connect {
         /// Target agent platform: 'antigravity', 'codex', 'hermes', 'cursor', 'claude', 'agents', or 'all' (auto-detects if omitted)
         platform: Option<String>,
@@ -896,6 +902,13 @@ pub enum Commands {
         /// Configure Model Context Protocol (MCP) server across detected client configs (Claude, Cursor, Antigravity)
         #[arg(long)]
         mcp: bool,
+    },
+
+    /// Manage and keyword-search local agent skills in ~/.lightmem/skills/ (skills.db)
+    #[command(visible_alias = "skills")]
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommand,
     },
 
     #[cfg(feature = "mcp")]
@@ -1039,6 +1052,83 @@ pub enum BackupCommand {
 
     /// List existing backups in <vault_dir>/backups/ (newest first)
     List,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SkillCommand {
+    /// Add a skill folder into ~/.lightmem/skills/ and extract search keywords
+    Add {
+        /// Path to the skill folder containing SKILL.md
+        path: PathBuf,
+
+        /// Override the skill directory/index name
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Symlink the folder into ~/.lightmem/skills/ instead of copying
+        #[arg(long)]
+        link: bool,
+
+        /// Index only SKILL.md (skip extra scripts/docs inside the folder)
+        #[arg(long)]
+        skip_files: bool,
+    },
+
+    /// Scan ~/.lightmem/skills/ and incrementally sync added, changed, or deleted skills
+    Sync {
+        /// Index only SKILL.md (skip extra scripts/docs inside skill folders)
+        #[arg(long)]
+        skip_files: bool,
+    },
+
+    /// Match skills for a prompt via keyword extraction + FTS5 search
+    Search {
+        /// Prompt or task description to match against indexed skills
+        query: String,
+
+        /// Maximum matching skills to return
+        #[arg(short = 'l', long, default_value = "3")]
+        limit: usize,
+
+        /// Minimum match score threshold (0.0 - 1.0)
+        #[arg(long = "min-score", visible_alias = "min-similarity")]
+        min_similarity: Option<f32>,
+
+        /// Include full SKILL.md instructions in the search output
+        #[arg(long)]
+        full: bool,
+    },
+
+    /// Read a skill's SKILL.md or a specific inside file
+    Get {
+        /// Skill name
+        name: String,
+
+        /// Optional relative path to an extra file inside the skill folder
+        #[arg(short = 'f', long)]
+        file: Option<String>,
+    },
+
+    /// List all indexed skills and extracted keywords
+    List,
+
+    /// Remove a skill from skills.db (and optionally delete its folder in ~/.lightmem/skills/)
+    #[command(visible_aliases = ["rm", "delete"])]
+    Remove {
+        /// Skill name to remove
+        name: String,
+
+        /// Also delete the folder inside ~/.lightmem/skills/
+        #[arg(long)]
+        purge_files: bool,
+    },
+
+    /// Re-extract skill keywords (e.g. after switching the answer LLM)
+    Reindex {
+        /// Index only SKILL.md (skip extra scripts/docs inside skill folders)
+        #[arg(long)]
+        skip_files: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1232,6 +1322,7 @@ fn extract_subcommand_name(cli: &Cli) -> String {
         Some(Commands::Autolink { .. }) => "autolink",
         Some(Commands::Observe { .. }) => "observe",
         Some(Commands::Connect { .. }) => "connect",
+        Some(Commands::Skill { .. }) => "skill",
         #[cfg(feature = "mcp")]
         Some(Commands::Mcp) => "mcp",
         Some(Commands::Completions { .. }) => "completions",
@@ -1254,6 +1345,11 @@ fn main() {
     }
     let cli = Cli::parse();
     let json = cli.json || std::env::args().any(|a| a == "--json");
+    let md = !json && (cli.md || std::env::args().any(|a| a == "--md"));
+    if md {
+        colored::control::set_override(false);
+    }
+    let fmt = OutputFormat::from_flags(json, md);
     let should_record = should_record_history(&cli);
     let subcommand = extract_subcommand_name(&cli);
     let args: Vec<String> = std::env::args().collect();
@@ -1277,7 +1373,7 @@ fn main() {
 
     if let Err(err) = run_res {
         if !err.is::<commands::AlreadyHandledError>() {
-            if CliView::try_render_known_error(&err, json) {
+            if CliView::try_render_known_error_fmt(&err, fmt) {
                 std::process::exit(1);
             }
             if json {
@@ -1288,6 +1384,8 @@ fn main() {
                         "error": format!("{err:#}"),
                     })
                 );
+            } else if md {
+                eprintln!("# Error\n\n{err:#}");
             } else {
                 eprintln!("Error: {err}");
             }

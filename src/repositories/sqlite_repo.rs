@@ -3267,7 +3267,7 @@ fn row_to_memory(row: &rusqlite::Row) -> rusqlite::Result<MemoryRecord> {
     })
 }
 
-fn serialize_f32_slice(slice: &[f32]) -> Vec<u8> {
+pub(crate) fn serialize_f32_slice(slice: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(slice.len() * 4);
     for &val in slice {
         bytes.extend_from_slice(&val.to_le_bytes());
@@ -3275,7 +3275,7 @@ fn serialize_f32_slice(slice: &[f32]) -> Vec<u8> {
     bytes
 }
 
-fn deserialize_f32_slice(bytes: &[u8]) -> Vec<f32> {
+pub(crate) fn deserialize_f32_slice(bytes: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(bytes.len() / 4);
     let (chunks, _) = bytes.as_chunks::<4>();
     for &chunk in chunks {
@@ -3294,7 +3294,7 @@ const FTS_STOPWORDS: &[&str] = &[
     "just", "only",
 ];
 
-fn extract_clean_fts_tokens(query: &str) -> Vec<String> {
+pub(crate) fn extract_clean_fts_tokens(query: &str) -> Vec<String> {
     let raw_tokens: Vec<&str> = query
         .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
         .map(|w| w.trim_matches(|c: char| c == '-' || c == '_'))
@@ -3315,7 +3315,7 @@ fn extract_clean_fts_tokens(query: &str) -> Vec<String> {
     active.into_iter().map(|s| s.to_string()).collect()
 }
 
-fn dedup_tokens(tokens: &[String], max_len: usize) -> Vec<String> {
+pub(crate) fn dedup_tokens(tokens: &[String], max_len: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for tok in tokens {
@@ -3330,7 +3330,7 @@ fn dedup_tokens(tokens: &[String], max_len: usize) -> Vec<String> {
     out
 }
 
-fn format_fts5_and_expr(tokens: &[String]) -> String {
+pub(crate) fn format_fts5_and_expr(tokens: &[String]) -> String {
     tokens
         .iter()
         .map(|clean| format!("\"{}\"*", clean))
@@ -3338,7 +3338,7 @@ fn format_fts5_and_expr(tokens: &[String]) -> String {
         .join(" ")
 }
 
-fn format_fts5_or_expr(tokens: &[String]) -> String {
+pub(crate) fn format_fts5_or_expr(tokens: &[String]) -> String {
     tokens
         .iter()
         .map(|clean| format!("\"{}\"*", clean))

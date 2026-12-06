@@ -86,7 +86,7 @@ class TestBinaryResolution(unittest.TestCase):
              patch.dict(os.environ, {"HOME": str(self.tmp)}, clear=True), \
              patch("urllib.request.urlretrieve", side_effect=RuntimeError("abort")) as mock_retrieve:
             with self.assertRaises(RuntimeError) as ctx:
-                ensure_binary_downloaded("v0.13.1")
+                ensure_binary_downloaded("v0.14.1")
             self.assertIn("lmem-armv7-unknown-linux-musleabihf.tar.gz", str(ctx.exception))
             self.assertTrue(mock_retrieve.called)
 

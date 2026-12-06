@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use lightmem::{
-    encode_base64, CliView, EntityFilter, MemoryType, MultimodalInput, ResolvedConnection,
+    encode_base64, CliView, EntityFilter, MdView, MemoryType, MultimodalInput, OutputFormat,
+    ResolvedConnection,
 };
 use std::path::{Path, PathBuf};
 
@@ -27,7 +28,7 @@ pub fn handle_recall(
     path: bool,
     open: bool,
     session: Option<&str>,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -49,7 +50,7 @@ pub fn handle_recall(
     let cat = category;
     let as_of_dt = as_of;
 
-    if !migrate_embeddings(&lm, false, json || path, false)? {
+    if !migrate_embeddings(&lm, false, fmt.is_machine() || path, false)? {
         return Ok(());
     }
     if precision && !path {
@@ -71,11 +72,15 @@ pub fn handle_recall(
             Ok(ans) => ans,
             Err(err) => {
                 let msg = err.to_string();
-                CliView::render_llm_or_error(&err, json);
+                CliView::render_llm_or_error_fmt(&err, fmt);
                 return Err(AlreadyHandledError::new(msg).into());
             }
         };
-        CliView::render_answer(&result, json)?;
+        if fmt.is_md() {
+            MdView::render_answer(&result)?;
+        } else {
+            CliView::render_answer(&result, fmt.is_json())?;
+        }
     } else {
         let filter_attachments = media.is_some() || path || save_to.is_some() || open;
         let fetch_limit = if filter_attachments {
@@ -140,8 +145,10 @@ pub fn handle_recall(
             if open {
                 open_files_in_default_app(&all_paths);
             }
-            if json {
+            if fmt.is_json() {
                 println!("{}", serde_json::to_string_pretty(&all_paths)?);
+            } else if fmt.is_md() {
+                MdView::render_paths(&all_paths)?;
             } else {
                 for p in all_paths {
                     println!("{}", p.display());
@@ -152,7 +159,7 @@ pub fn handle_recall(
             if open {
                 open_files_in_default_app(&all_saved);
             }
-            if json {
+            if fmt.is_json() {
                 let mut offset = 0usize;
                 let json_items: Vec<serde_json::Value> = results
                     .iter()
@@ -172,6 +179,8 @@ pub fn handle_recall(
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&json_items)?);
+            } else if fmt.is_md() {
+                MdView::render_recall(&display_query, &results, lm.db_path(), Some(&all_saved))?;
             } else {
                 CliView::render_recall(&display_query, &results, lm.db_path(), false)?;
                 if !all_saved.is_empty() {
@@ -191,7 +200,11 @@ pub fn handle_recall(
                 let all_paths = lm.materialize_memories_attachments(&ids, None)?;
                 open_files_in_default_app(&all_paths);
             }
-            CliView::render_recall(&display_query, &results, lm.db_path(), json)?;
+            if fmt.is_md() {
+                MdView::render_recall(&display_query, &results, lm.db_path(), None)?;
+            } else {
+                CliView::render_recall(&display_query, &results, lm.db_path(), fmt.is_json())?;
+            }
         }
     }
     Ok(())

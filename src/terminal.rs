@@ -1323,14 +1323,14 @@ fn readonly_connection(id: &str, scope: Option<MemoryScope>) -> Result<PathBuf> 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn doctor(
+pub fn doctor_with_format(
     db: &Option<PathBuf>,
     global: bool,
     connection: Option<&str>,
     scope: Option<MemoryScope>,
     session: Option<&str>,
     remote: Option<&str>,
-    machine: bool,
+    fmt: crate::OutputFormat,
 ) -> Result<()> {
     let cfg = LightMemConfig::try_load();
     let mut checks = Vec::new();
@@ -1483,8 +1483,31 @@ pub fn doctor(
         .iter()
         .any(|c| matches!(c["status"].as_str(), Some("error" | "needs_reindex")));
     let report = json!({"ok":ok,"mode":mode,"target":selected,"target_source":selected_source,"config_file":LightMemConfig::config_file(),"read_only":true,"network_tested":false,"checks":checks});
-    if machine {
+    if fmt.is_json() {
         println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if fmt.is_md() {
+        println!("# Doctor\n");
+        println!(
+            "- **Status**: {}",
+            if ok { "ok" } else { "attention_required" }
+        );
+        println!(
+            "- **Target**: {} ({})",
+            report["target"].as_str().unwrap_or(""),
+            report["mode"].as_str().unwrap_or("")
+        );
+        println!("- **Discovery**: {}", selected_source);
+        println!(
+            "- **Config File**: {}",
+            LightMemConfig::config_file().display()
+        );
+        println!("\n## Checks\n");
+        for check in &checks {
+            let status = check["status"].as_str().unwrap_or("unknown");
+            let name = check["check"].as_str().unwrap_or("");
+            let message = check["message"].as_str().unwrap_or("");
+            println!("- **{}** (`{}`): {}", name, status, message);
+        }
     } else {
         println!();
         println!(

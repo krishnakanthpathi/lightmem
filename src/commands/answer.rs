@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
-use lightmem::{CliView, EntityFilter, MemoryType, ResolvedConnection};
+use lightmem::{CliView, EntityFilter, MdView, MemoryType, OutputFormat, ResolvedConnection};
 use std::path::Path;
 
 use super::config::migrate_embeddings;
@@ -19,7 +19,7 @@ pub fn handle_answer(
     date: Option<NaiveDate>,
     limit: usize,
     session: Option<&str>,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -29,7 +29,7 @@ pub fn handle_answer(
     let as_of_dt = as_of;
     let tags = parse_tag_list(&tag);
 
-    if !migrate_embeddings(&lm, false, json, false)? {
+    if !migrate_embeddings(&lm, false, fmt.is_machine(), false)? {
         return Ok(());
     }
     let effective_reranker = if let Some(ref explicit_r) = reranker {
@@ -53,10 +53,14 @@ pub fn handle_answer(
         Ok(ans) => ans,
         Err(err) => {
             let msg = err.to_string();
-            CliView::render_llm_or_error(&err, json);
+            CliView::render_llm_or_error_fmt(&err, fmt);
             return Err(AlreadyHandledError::new(msg).into());
         }
     };
-    CliView::render_answer(&result, json)?;
+    if fmt.is_md() {
+        MdView::render_answer(&result)?;
+    } else {
+        CliView::render_answer(&result, fmt.is_json())?;
+    }
     Ok(())
 }

@@ -1,11 +1,13 @@
 use crate::models::link::{GraphSnapshot, RelatedMemory};
 use crate::models::{
     EntitySummary, ListSort, MemoryConflict, MemoryRecord, MemoryStatus, MemoryType,
-    PaginatedMemories, ScoredMemory, StorageStats,
+    PaginatedMemories, ScoredMemory, SkillRecord, SkillSearchHit, SkillSyncReport, StorageStats,
 };
 use crate::services::api_server::{
     AnswerRequest, AutolinkRequest, ClearPayload, ConflictsRequest, ForgetPayload, LinkRequest,
-    ObserveRequest, RecallRequest, RememberRequest, UnlinkRequest, UpdateRequest,
+    ObserveRequest, RecallRequest, RememberRequest, SkillAddRequest, SkillGetResponse,
+    SkillListResponse, SkillReindexRequest, SkillRemoveRequest, SkillSearchRequest,
+    SkillSyncRequest, UnlinkRequest, UpdateRequest,
 };
 use crate::services::observer::ObservedCandidate;
 use crate::services::reranker::AnswerResult;
@@ -583,5 +585,110 @@ impl RemoteClient {
             .into_json()
             .context("Failed to parse GraphSnapshot as JSON")?;
         Ok(graph)
+    }
+
+    pub fn skills_search(&self, req: &SkillSearchRequest) -> Result<Vec<SkillSearchHit>> {
+        let url = format!("{}/v1/skills/search", self.base_url);
+        let resp = self
+            .apply_auth(crate::services::http::http_agent().post(&url))
+            .send_json(req)
+            .map_err(|e| self.map_ureq_error(e))?;
+        let hits: Vec<SkillSearchHit> = resp
+            .into_json()
+            .context("Failed to parse SkillSearchHit list as JSON")?;
+        Ok(hits)
+    }
+
+    pub fn skills_list(&self) -> Result<SkillListResponse> {
+        let url = format!("{}/v1/skills/list", self.base_url);
+        let resp = self
+            .apply_auth(crate::services::http::http_agent().get(&url))
+            .call()
+            .map_err(|e| self.map_ureq_error(e))?;
+        let list: SkillListResponse = resp
+            .into_json()
+            .context("Failed to parse SkillListResponse as JSON")?;
+        Ok(list)
+    }
+
+    pub fn skills_get(&self, name: &str, file: Option<&str>) -> Result<SkillGetResponse> {
+        let mut url = format!(
+            "{}/v1/skills/get?name={}",
+            self.base_url,
+            query_encode(name)
+        );
+        if let Some(f) = file {
+            url.push_str(&format!("&file={}", query_encode(f)));
+        }
+        let resp = self
+            .apply_auth(crate::services::http::http_agent().get(&url))
+            .call()
+            .map_err(|e| self.map_ureq_error(e))?;
+        let res: SkillGetResponse = resp
+            .into_json()
+            .context("Failed to parse SkillGetResponse as JSON")?;
+        Ok(res)
+    }
+
+    pub fn skills_add(&self, req: &SkillAddRequest) -> Result<(SkillRecord, String, String)> {
+        let url = format!("{}/v1/skills/add", self.base_url);
+        let resp = self
+            .apply_auth(crate::services::http::http_agent().post(&url))
+            .send_json(req)
+            .map_err(|e| self.map_ureq_error(e))?;
+        let val: serde_json::Value = resp
+            .into_json()
+            .context("Failed to parse skills/add response as JSON")?;
+        let skill: SkillRecord = serde_json::from_value(val["skill"].clone())?;
+        let extractor = val["keyword_extractor"]
+            .as_str()
+            .unwrap_or("local")
+            .to_string();
+        let db = val["skills_db"].as_str().unwrap_or_default().to_string();
+        Ok((skill, extractor, db))
+    }
+
+    pub fn skills_sync(&self, skip_files: bool) -> Result<SkillSyncReport> {
+        let url = format!("{}/v1/skills/sync", self.base_url);
+        let resp = self
+            .apply_auth(crate::services::http::http_agent().post(&url))
+            .send_json(&SkillSyncRequest { skip_files })
+            .map_err(|e| self.map_ureq_error(e))?;
+        let report: SkillSyncReport = resp
+            .into_json()
+            .context("Failed to parse SkillSyncReport as JSON")?;
+        Ok(report)
+    }
+
+    pub fn skills_remove(&self, name: &str, purge_files: bool) -> Result<bool> {
+        let url = format!("{}/v1/skills/remove", self.base_url);
+        let resp = self
+            .apply_auth(crate::services::http::http_agent().post(&url))
+            .send_json(&SkillRemoveRequest {
+                name: name.to_string(),
+                purge_files,
+            })
+            .map_err(|e| self.map_ureq_error(e))?;
+        let val: serde_json::Value = resp
+            .into_json()
+            .context("Failed to parse skills/remove response as JSON")?;
+        Ok(val["removed"].as_bool().unwrap_or(false))
+    }
+
+    pub fn skills_reindex(&self, skip_files: bool) -> Result<(usize, String)> {
+        let url = format!("{}/v1/skills/reindex", self.base_url);
+        let resp = self
+            .apply_auth(crate::services::http::http_agent().post(&url))
+            .send_json(&SkillReindexRequest { skip_files })
+            .map_err(|e| self.map_ureq_error(e))?;
+        let val: serde_json::Value = resp
+            .into_json()
+            .context("Failed to parse skills/reindex response as JSON")?;
+        let count = val["reindexed"].as_u64().unwrap_or(0) as usize;
+        let extractor = val["keyword_extractor"]
+            .as_str()
+            .unwrap_or("local")
+            .to_string();
+        Ok((count, extractor))
     }
 }

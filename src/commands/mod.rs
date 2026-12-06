@@ -10,10 +10,11 @@ pub mod recall;
 pub mod remember;
 pub mod remote;
 pub mod service;
+pub mod skill;
 pub mod transfer;
 
 use anyhow::Result;
-use lightmem::{CliView, LightMemConfig};
+use lightmem::{CliView, LightMemConfig, MdView, OutputFormat};
 use std::path::{Path, PathBuf};
 
 use crate::terminal;
@@ -21,8 +22,13 @@ use crate::{Cli, Commands};
 pub use context::AlreadyHandledError;
 
 pub fn run(cli: Cli) -> Result<()> {
+    let fmt = OutputFormat::from_flags(cli.json, cli.md);
     if cli.version {
-        return CliView::render_version(cli.json);
+        return if fmt.is_md() {
+            MdView::render_version()
+        } else {
+            CliView::render_version(fmt.is_json())
+        };
     }
     if let Some(Commands::Completions { shell }) = &cli.command {
         return service::print_completions(*shell);
@@ -41,14 +47,14 @@ pub fn run(cli: Cli) -> Result<()> {
             cli.scope.clone(),
             cli.session.as_deref(),
             cli.remote.as_deref(),
-            cli.json,
+            fmt,
         );
     }
     if let Some(Commands::Local) = &cli.command {
-        return config::handle_local(cli.global, cli.json);
+        return config::handle_local(cli.global, fmt);
     }
     if let Some(Commands::Remote { url, api_key }) = &cli.command {
-        return config::handle_remote(url.clone(), api_key.clone(), cli.json);
+        return config::handle_remote(url.clone(), api_key.clone(), fmt);
     }
 
     let env_db = std::env::var("LIGHTMEM_DB")
@@ -63,10 +69,10 @@ pub fn run(cli: Cli) -> Result<()> {
         .unwrap_or_else(|| LightMemConfig::resolve_db_path(cli.global));
 
     if let Some(Commands::Identity { action }) = &cli.command {
-        return service::handle_identity(action, cli.json, default_db);
+        return service::handle_identity(action, fmt, default_db);
     }
     if let Some(Commands::Status) = &cli.command {
-        return manage::handle_status(cli.json, default_db);
+        return manage::handle_status(fmt, default_db);
     }
 
     let connection_id = cli.connection.clone().or_else(|| {
@@ -145,20 +151,19 @@ pub fn run(cli: Cli) -> Result<()> {
         if cli.command.is_none() {
             let stats = match client.stats() {
                 Ok(s) => s,
-                Err(ref e) => {
-                    return Err(context::handle_remote_network_error(
-                        remote_url, e, cli.json,
-                    ))
-                }
+                Err(ref e) => return Err(context::handle_remote_network_error(remote_url, e, fmt)),
             };
-            if cli.json {
+            if fmt.is_md() {
+                return MdView::render_stats(&stats, Path::new(remote_url));
+            }
+            if fmt.is_json() {
                 return CliView::render_stats(&stats, Path::new(remote_url), true);
             }
             CliView::render_intro(Path::new(remote_url), &stats);
             return Ok(());
         }
         if let Some(ref cmd) = cli.command {
-            match remote::handle_remote_command(&client, cmd, cli.session.as_deref(), cli.json) {
+            match remote::handle_remote_command(&client, cmd, cli.session.as_deref(), fmt) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(e) => {
@@ -168,9 +173,7 @@ pub fn run(cli: Cli) -> Result<()> {
                         || err_str.contains("Authentication failed")
                         || err_str.contains("Failed to reach remote server");
                     if is_network_or_auth && !err_str.contains("not supported in remote mode") {
-                        return Err(context::handle_remote_network_error(
-                            remote_url, &e, cli.json,
-                        ));
+                        return Err(context::handle_remote_network_error(remote_url, &e, fmt));
                     }
                     return Err(e);
                 }
@@ -181,7 +184,10 @@ pub fn run(cli: Cli) -> Result<()> {
     let Some(command) = cli.command else {
         let lm = context::open_controller(effective_db, global, connection)?;
         let stats = lm.stats()?;
-        if cli.json {
+        if fmt.is_md() {
+            return MdView::render_stats(&stats, lm.db_path());
+        }
+        if fmt.is_json() {
             return CliView::render_stats(&stats, lm.db_path(), true);
         }
         CliView::render_intro(lm.db_path(), &stats);
@@ -196,7 +202,7 @@ pub fn run(cli: Cli) -> Result<()> {
         | Commands::Local
         | Commands::Remote { .. } => unreachable!(),
 
-        Commands::Context => manage::handle_context(connection, effective_db, global, cli.json),
+        Commands::Context => manage::handle_context(connection, effective_db, global, fmt),
 
         Commands::Remember {
             content,
@@ -225,7 +231,7 @@ pub fn run(cli: Cli) -> Result<()> {
             provenance,
             no_entities,
             cli.session.as_deref(),
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -264,7 +270,7 @@ pub fn run(cli: Cli) -> Result<()> {
             path,
             open,
             cli.session.as_deref(),
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -291,7 +297,7 @@ pub fn run(cli: Cli) -> Result<()> {
             date,
             limit,
             cli.session.as_deref(),
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -328,7 +334,7 @@ pub fn run(cli: Cli) -> Result<()> {
             path,
             open,
             cli.session.as_deref(),
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -344,7 +350,7 @@ pub fn run(cli: Cli) -> Result<()> {
             save_to,
             path,
             open,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -378,13 +384,13 @@ pub fn run(cli: Cli) -> Result<()> {
             provenance,
             files,
             refresh_entities,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
         ),
 
-        Commands::Deduplicate => manage::handle_dedup(cli.json, effective_db, global, connection),
+        Commands::Deduplicate => manage::handle_dedup(fmt, effective_db, global, connection),
 
         Commands::Delete {
             ids,
@@ -402,7 +408,7 @@ pub fn run(cli: Cli) -> Result<()> {
             hard,
             no_backup,
             yes,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -422,7 +428,7 @@ pub fn run(cli: Cli) -> Result<()> {
             merge,
             replace,
             yes,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -438,7 +444,7 @@ pub fn run(cli: Cli) -> Result<()> {
             soft,
             no_backup,
             yes,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -448,15 +454,7 @@ pub fn run(cli: Cli) -> Result<()> {
             output,
             list,
             action,
-        } => manage::handle_backup(
-            output,
-            list,
-            action,
-            cli.json,
-            effective_db,
-            global,
-            connection,
-        ),
+        } => manage::handle_backup(output, list, action, fmt, effective_db, global, connection),
 
         Commands::Export {
             format,
@@ -479,7 +477,7 @@ pub fn run(cli: Cli) -> Result<()> {
             entity,
             cli.session.as_deref(),
             output_json,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -495,14 +493,14 @@ pub fn run(cli: Cli) -> Result<()> {
             enrich,
             replace,
             merge,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
         ),
 
         Commands::Bundle { action } => {
-            transfer::handle_bundle(action, cli.json, effective_db, global, connection)
+            transfer::handle_bundle(action, fmt, effective_db, global, connection)
         }
 
         Commands::Conflicts {
@@ -513,7 +511,7 @@ pub fn run(cli: Cli) -> Result<()> {
             yes,
             reranker,
             min_similarity,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -529,7 +527,7 @@ pub fn run(cli: Cli) -> Result<()> {
             target,
             relation,
             weight,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -543,44 +541,34 @@ pub fn run(cli: Cli) -> Result<()> {
             source,
             target,
             relation,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
         ),
 
-        Commands::Links { id } => {
-            graph::handle_links(id, cli.json, effective_db, global, connection)
-        }
+        Commands::Links { id } => graph::handle_links(id, fmt, effective_db, global, connection),
 
         Commands::Tags { query } => {
-            graph::handle_tags(query, cli.json, effective_db, global, connection)
+            graph::handle_tags(query, fmt, effective_db, global, connection)
         }
 
         Commands::Entities {
             name,
             val,
             memories,
-        } => manage::handle_entities(
-            name,
-            val,
-            memories,
-            cli.json,
-            effective_db,
-            global,
-            connection,
-        ),
+        } => manage::handle_entities(name, val, memories, fmt, effective_db, global, connection),
 
         Commands::Related { id, hops } => {
-            graph::handle_related(id, hops, cli.json, effective_db, global, connection)
+            graph::handle_related(id, hops, fmt, effective_db, global, connection)
         }
 
         Commands::Graph { focus, hops } => {
-            graph::handle_graph(focus, hops, cli.json, effective_db, global, connection)
+            graph::handle_graph(focus, hops, fmt, effective_db, global, connection)
         }
 
         Commands::Autolink { min_similarity } => {
-            graph::handle_autolink(min_similarity, cli.json, effective_db, global, connection)
+            graph::handle_autolink(min_similarity, fmt, effective_db, global, connection)
         }
 
         Commands::Observe {
@@ -602,7 +590,7 @@ pub fn run(cli: Cli) -> Result<()> {
             confidence,
             reranker,
             cli.session.as_deref(),
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -616,7 +604,7 @@ pub fn run(cli: Cli) -> Result<()> {
             provider_or_model,
             api_key,
             endpoint,
-            cli.json,
+            fmt,
             effective_db,
             global,
         ),
@@ -671,7 +659,7 @@ pub fn run(cli: Cli) -> Result<()> {
             remote,
             api_key,
             clear_remote,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -693,16 +681,16 @@ pub fn run(cli: Cli) -> Result<()> {
             entity_extraction,
             dry_run,
             yes,
-            cli.json,
+            fmt,
             effective_db,
             global,
         ),
 
         Commands::Reindex { yes } => {
-            config::handle_reindex(yes, cli.json, effective_db, global, connection)
+            config::handle_reindex(yes, fmt, effective_db, global, connection)
         }
 
-        Commands::Stats => manage::handle_stats(cli.json, effective_db, global, connection),
+        Commands::Stats => manage::handle_stats(fmt, effective_db, global, connection),
 
         Commands::Connect {
             platform,
@@ -710,14 +698,22 @@ pub fn run(cli: Cli) -> Result<()> {
             path,
             list,
             mcp,
-        } => service::handle_connect(platform, workspace, path, list, cli.json, mcp, connection),
+        } => service::handle_connect(platform, workspace, path, list, fmt, mcp, connection),
+
+        Commands::Skill { action } => skill::handle_skill(action, fmt, effective_db),
 
         #[cfg(feature = "mcp")]
         Commands::Mcp => service::handle_mcp(global, effective_db, connection),
 
         Commands::Completions { shell } => service::print_completions(shell),
 
-        Commands::Version => CliView::render_version(cli.json),
+        Commands::Version => {
+            if fmt.is_md() {
+                MdView::render_version()
+            } else {
+                CliView::render_version(fmt.is_json())
+            }
+        }
 
         Commands::Serve {
             host,
@@ -735,7 +731,7 @@ pub fn run(cli: Cli) -> Result<()> {
             daemon,
             stop,
             status,
-            cli.json,
+            fmt,
             effective_db,
             global,
             connection,
@@ -743,15 +739,13 @@ pub fn run(cli: Cli) -> Result<()> {
             cli.connection.as_deref(),
         ),
 
-        Commands::Uninstall { purge_data, yes } => {
-            service::handle_uninstall(purge_data, yes, cli.json)
-        }
+        Commands::Uninstall { purge_data, yes } => service::handle_uninstall(purge_data, yes, fmt),
 
         Commands::History {
             query,
             limit,
             status,
             clear,
-        } => manage::handle_history(query, limit, status, clear, cli.json),
+        } => manage::handle_history(query, limit, status, clear, fmt),
     }
 }

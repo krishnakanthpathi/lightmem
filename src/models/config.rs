@@ -1005,6 +1005,14 @@ impl LightMemConfig {
         Self::config_dir().join("memories.db")
     }
 
+    pub fn skills_dir() -> PathBuf {
+        Self::config_dir().join("skills")
+    }
+
+    pub fn skills_db_path() -> PathBuf {
+        Self::config_dir().join("skills.db")
+    }
+
     pub fn load() -> Self {
         match Self::try_load() {
             Ok(cfg) => cfg,
@@ -1030,14 +1038,20 @@ impl LightMemConfig {
         let mut cfg: Self = serde_json::from_value(raw_val.clone())
             .with_context(|| format!("Invalid configuration at {}", path.display()))?;
         cfg.reranker = Self::normalize_reranker(&cfg.reranker, legacy_qa);
+        Self::normalize_loaded_backend_models(&mut cfg);
+        Ok(cfg)
+    }
+
+    fn normalize_loaded_backend_models(cfg: &mut Self) {
         if cfg.backend == "onnx" {
             let emb = cfg.embedding_model.trim().to_lowercase();
-            let is_chat = emb.contains("qwen")
+            let is_chat = (emb.contains("qwen")
                 || emb.contains("llama")
                 || emb.contains("mistral")
                 || emb.contains("gemma")
                 || emb.contains("coder")
-                || emb.contains("chat");
+                || emb.contains("chat"))
+                && !emb.contains("embed");
             if is_chat {
                 if cfg.reranker == "ollama" || cfg.reranker.is_empty() {
                     cfg.reranker = format!("ollama:{}", cfg.embedding_model);
@@ -1057,7 +1071,6 @@ impl LightMemConfig {
         } else {
             "on".to_string()
         };
-        Ok(cfg)
     }
 
     pub fn redacted_json(&self) -> Result<serde_json::Value> {
@@ -1422,5 +1435,31 @@ mod tests {
         assert_eq!(cfg.get_field("backend").unwrap(), "hash");
         assert!(cfg.get_field("nonexistent_key").is_err());
         assert!(cfg.set_field("nonexistent_key", "val").is_err());
+    }
+
+    #[test]
+    fn test_embeddinggemma_not_misclassified_as_chat_model() {
+        let mut emb_cfg = LightMemConfig {
+            backend: "onnx".to_string(),
+            onnx_model: Some("/tmp/custom-embeddinggemma".to_string()),
+            embedding_model: "embeddinggemma-2".to_string(),
+            reranker: "top1".to_string(),
+            ..LightMemConfig::default()
+        };
+        LightMemConfig::normalize_loaded_backend_models(&mut emb_cfg);
+        assert_eq!(emb_cfg.embedding_model, "embeddinggemma-2");
+        assert_eq!(emb_cfg.reranker, "top1");
+
+        // Genuine chat gemma model in embedding_model still recovers safely
+        let mut chat_cfg = LightMemConfig {
+            backend: "onnx".to_string(),
+            onnx_model: Some("bge-small".to_string()),
+            embedding_model: "gemma4:31b-cloud".to_string(),
+            reranker: "ollama".to_string(),
+            ..LightMemConfig::default()
+        };
+        LightMemConfig::normalize_loaded_backend_models(&mut chat_cfg);
+        assert_eq!(chat_cfg.embedding_model, "bge-small");
+        assert_eq!(chat_cfg.reranker, "ollama:gemma4:31b-cloud");
     }
 }

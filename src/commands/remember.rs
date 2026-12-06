@@ -1,5 +1,5 @@
 use anyhow::Result;
-use lightmem::{CliView, MemoryType, ResolvedConnection};
+use lightmem::{CliView, MdView, MemoryType, OutputFormat, ResolvedConnection};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ pub fn handle_remember(
     provenance: Option<String>,
     no_entities: bool,
     session: Option<&str>,
-    json: bool,
+    fmt: OutputFormat,
     effective_db: Option<&Path>,
     global: bool,
     connection: Option<&ResolvedConnection>,
@@ -59,7 +59,7 @@ pub fn handle_remember(
         })
         .unwrap_or_default();
 
-    if !migrate_embeddings(&lm, false, json, false)? {
+    if !migrate_embeddings(&lm, false, fmt.is_machine(), false)? {
         return Ok(());
     }
     let (memory, conflicts, entity_warning) = lm.remember_with_attachments_and_entities(
@@ -76,13 +76,23 @@ pub fn handle_remember(
         supersede,
         provenance,
     )?;
-    CliView::render_remembered_full(
-        &memory,
-        &conflicts,
-        supersede,
-        lm.db_path(),
-        json,
-        entity_warning.as_deref(),
-    )?;
+    if fmt.is_md() {
+        MdView::render_remembered(
+            &memory,
+            &conflicts,
+            supersede,
+            lm.db_path(),
+            entity_warning.as_deref(),
+        )?;
+    } else {
+        CliView::render_remembered_full(
+            &memory,
+            &conflicts,
+            supersede,
+            lm.db_path(),
+            fmt.is_json(),
+            entity_warning.as_deref(),
+        )?;
+    }
     Ok(())
 }
